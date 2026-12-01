@@ -16,6 +16,9 @@ from talentscout.agents.assessment_report import (
     CompetencyAssessment,
 )
 from talentscout.agents.graph import build_interview_graph
+from talentscout.agents.question_constraints import (
+    MAX_INTERVIEW_QUESTION_LENGTH,
+)
 from talentscout.agents.role_competency import (
     AssessmentPriority,
     CompetencyRequirement,
@@ -168,23 +171,27 @@ class FakeAssessmentReportAgent(AssessmentReportAgent):
 
 
 class FakeLLM:
-    """Return a deterministic interview question without calling an LLM provider."""
+    """Return deterministic interview questions without calling an LLM provider."""
 
-    def __init__(self) -> None:
+    def __init__(self, responses: list[str] | None = None) -> None:
         """Initialize the fake LLM and call tracking."""
         self.call_count = 0
         self.system_prompts: list[str] = []
         self.user_prompts: list[str] = []
+        self.responses = responses
 
     async def generate(
         self,
         system_prompt: str,
         user_prompt: str,
     ) -> str:
-        """Return a deterministic interview question."""
+        """Return a configured response or the default interview question."""
         self.call_count += 1
         self.system_prompts.append(system_prompt)
         self.user_prompts.append(user_prompt)
+
+        if self.responses is not None:
+            return self.responses[self.call_count - 1]
 
         return "How would you design a FastAPI service for this role?"
 
@@ -472,4 +479,54 @@ async def test_interview_graph_rejects_early_completion_with_insufficient_eviden
     assert result["sufficiently_assessed_competencies"] == []
     assert result["remaining_competencies"] == ["API resilience"]
     assert report_agent.call_count == 0
+    assert llm.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_interview_graph_retries_oversized_question() -> None:
+    """Retry once when the LLM generates an oversized question."""
+    oversized_question = "x" * (MAX_INTERVIEW_QUESTION_LENGTH + 1)
+    valid_question = "How would you handle database connection failures?"
+    llm = FakeLLM(responses=[oversized_question, valid_question])
+    graph = build_interview_graph(
+        retriever=FakeRetriever(),
+        llm=llm,
+        role_competency_agent=FakeRoleCompetencyAgent(),
+    )
+    initial_state: InterviewState = {
+        "job_id": uuid4(),
+        "job_description": "Build backend services using Python and FastAPI.",
+    }
+
+    result = await graph.ainvoke(initial_state)
+
+    assert llm.call_count == 2
+    assert result["current_question"] == valid_question
+    assert len(result["current_question"]) <= MAX_INTERVIEW_QUESTION_LENGTH
+    assert "previous output violated the length constraint" in llm.system_prompts[1]
+
+
+@pytest.mark.asyncio
+async def test_interview_graph_rejects_question_after_failed_retry() -> None:
+    """Raise an error when both generated questions exceed the limit."""
+    oversized_question = "x" * (MAX_INTERVIEW_QUESTION_LENGTH + 1)
+    llm = FakeLLM(
+        responses=[oversized_question, oversized_question],
+    )
+    graph = build_interview_graph(
+        retriever=FakeRetriever(),
+        llm=llm,
+        role_competency_agent=FakeRoleCompetencyAgent(),
+    )
+    initial_state: InterviewState = {
+        "job_id": uuid4(),
+        "job_description": "Build backend services using Python and FastAPI.",
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="could not generate a valid question within",
+    ):
+        await graph.ainvoke(initial_state)
+
     assert llm.call_count == 2
