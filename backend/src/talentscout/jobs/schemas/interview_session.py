@@ -1,5 +1,6 @@
 """Pydantic request and response schemas for interview sessions."""
 
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -37,5 +38,18 @@ class InterviewSessionResponse(BaseModel):
     status: InterviewSessionStatus
     current_question: str | None = None
     interview_complete: bool
+    turn_count: int
+    assessment_report: AssessmentReport | None = None
+
+
+class InterviewSessionSummaryResponse(BaseModel):
+    """Expose interview history and assessment results to recruiters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    job_id: UUID
+    status: InterviewSessionStatus
+    created_at: datetime
     turn_count: int
     assessment_report: AssessmentReport | None = None

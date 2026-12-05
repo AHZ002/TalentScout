@@ -834,3 +834,81 @@ textarea {
     margin: 26px auto;
   }
 }
+
+/* Recruiter interview history */
+
+.interview-history {
+  margin-top: 26px;
+}
+
+.interview-list {
+  display: grid;
+  gap: 14px;
+  margin-top: 18px;
+}
+
+.interview-item {
+  min-width: 0;
+  padding: 17px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: var(--background);
+}
+
+.interview-item-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 15px;
+}
+
+.interview-copy {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+.interview-copy strong {
+  overflow-wrap: anywhere;
+  font-size: 0.88rem;
+}
+
+.interview-copy .muted {
+  font-size: 0.75rem;
+}
+
+.status-pill.completed {
+  background: #e8f6ed;
+  color: #18794e;
+}
+
+.interview-report-details {
+  margin-top: 16px;
+  padding-top: 13px;
+  border-top: 1px solid var(--border);
+}
+
+.interview-report-details summary {
+  color: var(--accent);
+  font-size: 0.82rem;
+  font-weight: 750;
+  cursor: pointer;
+}
+
+.interview-report-details[open] summary {
+  margin-bottom: 15px;
+}
+
+.interview-report-details .assessment-report {
+  margin-top: 15px;
+}
+
+@media (max-width: 480px) {
+  .interview-item {
+    padding: 13px;
+  }
+
+  .interview-item-header {
+    flex-direction: column;
+  }
+}

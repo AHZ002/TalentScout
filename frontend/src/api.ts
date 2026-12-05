@@ -60,6 +60,15 @@ export interface InterviewSession {
   assessment_report: AssessmentReport | null;
 }
 
+export interface InterviewSessionSummary {
+  id: string;
+  job_id: string;
+  status: string;
+  created_at: string;
+  turn_count: number;
+  assessment_report: AssessmentReport | null;
+}
+
 // -----------------------------------------------------------------------------
 // API error types
 // -----------------------------------------------------------------------------
@@ -171,6 +180,9 @@ export const api = {
     request<GuidanceDocument[]>(
       `/jobs/${jobId}/additional-interview-guidance`,
     ),
+
+  listJobInterviews: (jobId: string) =>
+    request<InterviewSessionSummary[]>(`/jobs/${jobId}/interviews`),
 
   uploadGuidanceDocument: (jobId: string, file: File) => {
     const body = new FormData();

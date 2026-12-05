@@ -81,6 +81,24 @@ class InterviewSessionService:
         self._validate_lifecycle(interview_session.status, state)
         return interview_session
 
+    async def list_job_sessions(
+        self,
+        job_id: UUID,
+    ) -> list[InterviewSession]:
+        """Return validated interview sessions belonging to an existing job."""
+        job = await self.job_repository.get_by_id(job_id)
+
+        if job is None:
+            raise JobNotFoundError(f"Job '{job_id}' was not found.")
+
+        interview_sessions = await self.session_repository.list_by_job_id(job_id)
+
+        for interview_session in interview_sessions:
+            state = self._read_session_state(interview_session)
+            self._validate_lifecycle(interview_session.status, state)
+
+        return interview_sessions
+
     async def resume_session(
         self,
         session_id: UUID,

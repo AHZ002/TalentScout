@@ -11,6 +11,7 @@ import {
   type AssessmentReport,
   type GuidanceDocument,
   type InterviewSession,
+  type InterviewSessionSummary,
   type Job,
 } from "./api";
 import "./App.css";
@@ -19,6 +20,15 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "An unexpected error occurred.";
 }
 
+function formatInterviewDate(value: string): string {
+  const date = new Date(value);
+
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+
+  return date.toLocaleString();
+}
 
 function AssessmentList({
   title,
@@ -299,6 +309,8 @@ function RecruiterDashboard() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selectedJobId, setSelectedJobId] = useState("");
   const [documents, setDocuments] = useState<GuidanceDocument[]>([]);
+  const [interviews, setInterviews] = useState<InterviewSessionSummary[]>([]);
+  const [interviewsLoading, setInterviewsLoading] = useState(false);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -370,6 +382,43 @@ const loadJobs = useCallback(async () => {
       .catch((cause: unknown) => {
         if (!cancelled) {
           setError(errorMessage(cause));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedJobId]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void Promise.resolve().then(() => {
+      if (!cancelled) {
+        setInterviews([]);
+        setInterviewsLoading(Boolean(selectedJobId));
+      }
+    });
+
+    if (!selectedJobId) {
+      return;
+    }
+
+    api
+      .listJobInterviews(selectedJobId)
+      .then((result) => {
+        if (!cancelled) {
+          setInterviews(result);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (!cancelled) {
+          setError(errorMessage(cause));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setInterviewsLoading(false);
         }
       });
 
@@ -602,6 +651,77 @@ const loadJobs = useCallback(async () => {
                   <p className="muted empty-docs">No guidance documents uploaded for this role.</p>
                 ) : null}
               </div>
+
+              <div className="divider" />
+
+              <section className="interview-history">
+                <div className="section-heading">
+                  <div>
+                    <p className="eyebrow">CANDIDATE ACTIVITY</p>
+                    <h3>Interview history</h3>
+                  </div>
+                  <span className="count">{interviews.length}</span>
+                </div>
+
+                {interviewsLoading ? (
+                  <p className="muted">Loading interview history…</p>
+                ) : null}
+
+                {!interviewsLoading && interviews.length === 0 ? (
+                  <p className="muted empty-docs">
+                    No interviews have been conducted for this role yet.
+                  </p>
+                ) : null}
+
+                {!interviewsLoading ? (
+                  <div className="interview-list">
+                    {interviews.map((interview) => (
+                      <article className="interview-item" key={interview.id}>
+                        <div className="interview-item-header">
+                          <div className="interview-copy">
+                            <strong>Interview · {interview.id.slice(0, 8)}</strong>
+                            <span className="muted">
+                              {formatInterviewDate(interview.created_at)}
+                            </span>
+                            <span className="muted">
+                              {interview.turn_count}{" "}
+                              {interview.turn_count === 1
+                                ? "question"
+                                : "questions"}
+                            </span>
+                          </div>
+
+                          <span
+                            className={`status-pill ${
+                              interview.status === "completed" ? "completed" : ""
+                            }`}
+                          >
+                            {interview.status.replaceAll("_", " ")}
+                          </span>
+                        </div>
+
+                        {interview.status === "completed" &&
+                        interview.assessment_report ? (
+                          <details className="interview-report-details">
+                            <summary>View assessment report</summary>
+                            <AssessmentReportView
+                              report={interview.assessment_report}
+                            />
+                          </details>
+                        ) : interview.status === "completed" ? (
+                          <p className="assessment-empty">
+                            No assessment report is available for this interview.
+                          </p>
+                        ) : (
+                          <p className="assessment-empty">
+                            This interview is still in progress.
+                          </p>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                ) : null}
+              </section>
 
               <div className="launch-card">
                 <div>

@@ -23,6 +23,7 @@ from talentscout.jobs.repositories.job import JobRepository
 from talentscout.jobs.schemas.interview_session import (
     InterviewAnswerSubmit,
     InterviewSessionResponse,
+    InterviewSessionSummaryResponse,
 )
 from talentscout.jobs.services.interview_session import (
     InterviewSessionAlreadyCompletedError,
@@ -77,6 +78,22 @@ def build_session_response(
         status=interview_session.status,
         current_question=state.get("current_question"),
         interview_complete=state.get("interview_complete", False),
+        turn_count=len(state.get("interview_history", [])),
+        assessment_report=state.get("assessment_report"),
+    )
+
+
+def build_session_summary_response(
+    interview_session: InterviewSession,
+) -> InterviewSessionSummaryResponse:
+    """Convert a persisted interview session into a recruiter-facing summary."""
+    state = deserialize_interview_state(interview_session.state)
+
+    return InterviewSessionSummaryResponse(
+        id=interview_session.id,
+        job_id=interview_session.job_id,
+        status=interview_session.status,
+        created_at=interview_session.created_at,
         turn_count=len(state.get("interview_history", [])),
         assessment_report=state.get("assessment_report"),
     )
@@ -140,7 +157,31 @@ async def start_interview(
             detail="Interview session changed while processing. Please retry.",
         ) from exc
 
-    return build_session_response(saved_session, result)
+    saved_state = deserialize_interview_state(saved_session.state)
+    return build_session_response(saved_session, saved_state)
+
+
+@router.get(
+    "/jobs/{job_id}/interviews",
+    response_model=list[InterviewSessionSummaryResponse],
+)
+async def list_job_interviews(
+    job_id: UUID,
+    service: InterviewSessionService = Depends(get_interview_session_service),
+) -> list[InterviewSessionSummaryResponse]:
+    """Return interview history and assessment reports for a recruiter job."""
+    try:
+        interview_sessions = await service.list_job_sessions(job_id)
+    except JobNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found",
+        ) from exc
+
+    return [
+        build_session_summary_response(interview_session)
+        for interview_session in interview_sessions
+    ]
 
 
 @router.get(
