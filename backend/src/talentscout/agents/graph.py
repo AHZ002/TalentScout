@@ -1,6 +1,6 @@
 """LangGraph workflow for generating context-aware technical interview questions."""
 
-from typing import Any
+from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
 
@@ -15,6 +15,9 @@ from talentscout.agents.assessment_report import (
     AssessmentReportRequest,
 )
 from talentscout.agents.interview_types import InterviewTurn
+from talentscout.agents.question_constraints import (
+    MAX_INTERVIEW_QUESTION_LENGTH,
+)
 from talentscout.agents.role_competency import (
     RoleCompetencyAgent,
     RoleCompetencyAnalysis,
@@ -56,12 +59,19 @@ async def evaluate_answer(
     if question is None:
         raise ValueError("Cannot evaluate a candidate answer without a current question.")
 
+    target_competency = state.get("current_question_competency")
+
     interview_history = list(state.get("interview_history", []))
     turn_number = len(interview_history) + 1
 
     role_competencies = state["role_competency_analysis"].competencies
     competency_names = [competency.name for competency in role_competencies]
     valid_competencies = set(competency_names)
+
+    if target_competency is not None and target_competency not in valid_competencies:
+        raise ValueError(
+            f"Current question targets an unknown competency: {target_competency}"
+        )
 
     previously_assessed = {
         competency
@@ -82,6 +92,7 @@ async def evaluate_answer(
     evaluation = await answer_evaluation_agent.evaluate(
         AnswerEvaluationRequest(
             question=question,
+            target_competency=target_competency,
             candidate_answer=state["candidate_answer"],
             role_competency_analysis=state["role_competency_analysis"],
             turn_number=turn_number,
@@ -112,14 +123,15 @@ async def evaluate_answer(
             f"by the answer: {sorted(invalid_sufficient_competencies)}"
         )
 
-    # Preserve the complete question, answer, and evaluation.
-    interview_history.append(
-        {
-            "question": question,
-            "candidate_answer": state["candidate_answer"],
-            "evaluation": evaluation,
-        }
-    )
+    # Preserve the complete question, answer, evaluation, and target.
+    completed_turn: InterviewTurn = {
+        "question": question,
+        "candidate_answer": state["candidate_answer"],
+        "evaluation": evaluation,
+    }
+    if target_competency is not None:
+        completed_turn["target_competency"] = target_competency
+    interview_history.append(completed_turn)
 
     assessed_after_evaluation = sorted(previously_assessed | set(evaluation.assessed_competencies))
 
@@ -133,12 +145,16 @@ async def evaluate_answer(
         name for name in competency_names if name not in sufficiently_assessed_set
     ]
 
-    # Completion requires both the evaluator's recommendation and sufficient
-    # evidence for every required competency. The turn limit remains a
-    # deterministic safety boundary.
-    interview_complete = (
-        evaluation.next_action is InterviewDecision.COMPLETE and not remaining_after_evaluation
-    ) or turn_number >= MAX_INTERVIEW_TURNS
+    completion_reason: Literal["evidence_sufficient", "max_turns_reached"] | None = None
+    if (
+        evaluation.next_action is InterviewDecision.COMPLETE
+        and not remaining_after_evaluation
+    ):
+        completion_reason = "evidence_sufficient"
+    elif turn_number >= MAX_INTERVIEW_TURNS:
+        completion_reason = "max_turns_reached"
+
+    interview_complete = completion_reason is not None
 
     return {
         **state,
@@ -148,6 +164,7 @@ async def evaluate_answer(
         "sufficiently_assessed_competencies": sufficiently_assessed_after_evaluation,
         "remaining_competencies": remaining_after_evaluation,
         "interview_complete": interview_complete,
+        "completion_reason": completion_reason,
     }
 
 
@@ -179,6 +196,23 @@ class InterviewerAgent:
         answer_evaluation = state.get("answer_evaluation")
         assessed_competencies = state.get("assessed_competencies", [])
         remaining_competencies = state.get("remaining_competencies", [])
+        competency_names = [
+            competency.name for competency in role_competency_analysis.competencies
+        ]
+        if not competency_names:
+            raise ValueError("The role analysis returned no competencies to assess.")
+
+        # Preserve the role-analysis ordering when selecting the next
+        # unresolved competency. If all are sufficient but the evaluator
+        # still requests another turn, probe the first role competency.
+        target_competency = next(
+            (
+                name
+                for name in competency_names
+                if name in remaining_competencies
+            ),
+            competency_names[0],
+        )
 
         # For the first question, retrieve documents using the JD.
         # For later questions, use the JD together with the candidate's
@@ -213,31 +247,68 @@ class InterviewerAgent:
             answer_evaluation=answer_evaluation,
             assessed_competencies=assessed_competencies,
             remaining_competencies=remaining_competencies,
+            target_competency=target_competency,
         )
 
         # Generate the question through the provider-independent LLM service.
-        question = await self.llm.generate(
-            system_prompt=(
-                "You are TalentScout's technical interviewer. "
-                "Generate one clear technical interview question. "
-                "Base the question on the job description, role competencies, "
-                "relevant retrieved Additional Interview Guidance, interview "
-                "history, and the latest answer evaluation. "
-                "Adapt the next question to the candidate's demonstrated "
-                "strengths and remaining gaps. Prefer probing an unresolved "
-                "competency or gap over repeating a previously covered area. "
-                "Use the candidate's previous answer when available to make "
-                "the next question relevant and appropriately challenging. "
-                "Do not invent company-specific facts."
-            ),
-            user_prompt=prompt,
+        system_prompt = (
+            "You are TalentScout's technical interviewer. "
+            "Generate exactly one clear, focused technical interview question. "
+            "Base it on the job description, role competencies, relevant "
+            "retrieved Additional Interview Guidance, interview history, "
+            "and the latest answer evaluation. "
+            "Adapt the question to the candidate's demonstrated strengths "
+            "and remaining gaps. Prefer probing an unresolved competency "
+            "over repeating a previously covered area. "
+            "Your primary task is to assess the explicitly selected target "
+            "competency in the user prompt. Do not switch to another competency "
+            "just because it appears elsewhere in the job description. "
+            "Use the candidate's previous answer when available. "
+            "Do not invent company-specific facts. "
+            "Keep the question between 25 and 45 words, preferably one or "
+            "two sentences. Assess one primary technical concept and, at "
+            "most, one closely related clarification. "
+            "Use clear, conversational, professional language. "
+            "Return only the question in plain text. Do not include headings, "
+            "introductions, explanations, answer hints, or markdown formatting. "
+            f"The question must not exceed {MAX_INTERVIEW_QUESTION_LENGTH} characters."
         )
+        question = (
+            await self.llm.generate(
+                system_prompt=system_prompt,
+                user_prompt=prompt,
+            )
+        ).strip()
+
+        # Retry once if the model ignores the question-length constraint.
+        if not question or len(question) > MAX_INTERVIEW_QUESTION_LENGTH:
+            retry_question = (
+                await self.llm.generate(
+                    system_prompt=(
+                        system_prompt
+                        + " Your previous output violated the length constraint. "
+                        + "Generate a substantially shorter question. "
+                        + "Return only one question in plain text."
+                    ),
+                    user_prompt=prompt,
+                )
+            ).strip()
+            question = retry_question
+
+        # Never silently truncate a question or pass an oversized question
+        # into answer evaluation.
+        if not question or len(question) > MAX_INTERVIEW_QUESTION_LENGTH:
+            raise ValueError(
+                "The interviewer could not generate a valid question within "
+                f"{MAX_INTERVIEW_QUESTION_LENGTH} characters after one retry."
+            )
 
         return {
             **state,
             "candidate_answer": "",
             "retrieved_context": retrieved_context,
             "current_question": question,
+            "current_question_competency": target_competency,
             "interview_history": interview_history,
         }
 
@@ -251,6 +322,7 @@ class InterviewerAgent:
         answer_evaluation: AnswerEvaluation | None,
         assessed_competencies: list[str],
         remaining_competencies: list[str],
+        target_competency: str | None = None,
     ) -> str:
         """Build the interviewer prompt from the complete interview context."""
         # Combine retrieved guidance chunks into a single context section.
@@ -290,6 +362,11 @@ class InterviewerAgent:
             f"Assessed competencies: {assessed_competencies}\n"
             f"Remaining competencies: {remaining_competencies}"
         )
+        target_text = (
+            f"Target competency for this question: {target_competency}"
+            if target_competency
+            else "No target competency selected."
+        )
 
         return (
             f"Job description:\n{job_description}\n\n"
@@ -299,6 +376,10 @@ class InterviewerAgent:
             f"Interview history:\n{history_text}\n\n"
             f"Latest answer evaluation:\n{evaluation_text}\n\n"
             f"Interview progress:\n{progress_text}\n\n"
+            f"{target_text}\n\n"
+            "The next question MUST primarily assess this target competency. "
+            "Do not switch to a different competency unless the target is "
+            "already sufficiently assessed.\n\n"
             f"Candidate's latest answer:\n"
             f"{candidate_answer or 'No previous answer; this is the first question.'}\n\n"
             "Generate the next technical interview question. "
@@ -372,17 +453,25 @@ def build_interview_graph(
         state: InterviewState,
     ) -> InterviewState:
         """Generate the final report from the completed interview evidence."""
+        completion_reason = state.get("completion_reason")
+        if completion_reason is None:
+            raise ValueError("Cannot generate an assessment report without a completion reason.")
+
         report = await report_agent.generate(
             AssessmentReportRequest(
                 job_description=state["job_description"],
                 role_competency_analysis=state["role_competency_analysis"],
                 interview_history=state["interview_history"],
+                completion_reason=completion_reason,
+                remaining_competencies=state.get("remaining_competencies", []),
             )
         )
 
         return {
             **state,
             "assessment_report": report,
+            "current_question": None,
+            "current_question_competency": None,
         }
 
     graph.add_node(

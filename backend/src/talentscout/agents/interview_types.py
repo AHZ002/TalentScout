@@ -1,6 +1,6 @@
 """Shared types used across the interview workflow."""
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from talentscout.agents.answer_evaluation import AnswerEvaluation
 
@@ -11,3 +11,4 @@ class InterviewTurn(TypedDict):
     question: str
     candidate_answer: str
     evaluation: AnswerEvaluation
+    target_competency: NotRequired[str]

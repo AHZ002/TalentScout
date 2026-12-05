@@ -115,7 +115,10 @@ async def run() -> None:
         print(f"\nINTERVIEWER QUESTION\n{state['current_question']}\n")
 
         while not state.get("interview_complete", False):
-            answer = input("Your candidate answer (type 'quit' to stop): ").strip()
+            answer = input(
+                "Your complete candidate answer on one line "
+                "(type 'quit' to stop): "
+            ).strip()
 
             if answer.lower() == "quit":
                 print("\nTest stopped by user. No database changes were made.")
@@ -138,12 +141,20 @@ async def run() -> None:
 
             print(
                 "\nInterview progress: "
-                f"{len(state.get('assessed_competencies', []))} assessed, "
+                f"{len(state.get('assessed_competencies', []))} addressed, "
+                f"{len(state.get('sufficiently_assessed_competencies', []))} "
+                "sufficiently assessed, "
                 f"{len(state.get('remaining_competencies', []))} remaining"
             )
 
             if state.get("interview_complete", False):
-                print("\nThe workflow decided that enough evidence has been collected.")
+                if state.get("completion_reason") == "evidence_sufficient":
+                    print("\nThe interview completed with sufficient competency evidence.")
+                elif state.get("completion_reason") == "max_turns_reached":
+                    print(
+                        "\nThe interview reached its maximum turn limit. "
+                        "Some competencies still require further assessment."
+                    )
                 print_json("FINAL ASSESSMENT REPORT", state["assessment_report"])
                 break
 

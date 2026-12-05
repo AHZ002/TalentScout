@@ -1,6 +1,7 @@
 """Generate the final evidence-based assessment report for an interview."""
 
 import json
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -29,6 +30,10 @@ class AssessmentReportRequest(BaseModel):
     job_description: str = Field(min_length=1, max_length=20_000)
     role_competency_analysis: RoleCompetencyAnalysis
     interview_history: list[InterviewTurn] = Field(min_length=1, max_length=50)
+    completion_reason: Literal["evidence_sufficient", "max_turns_reached"] = (
+        "evidence_sufficient"
+    )
+    remaining_competencies: list[str] = Field(default_factory=list, max_length=20)
 
 
 class AssessmentReport(BaseModel):
@@ -171,18 +176,13 @@ class AssessmentReportAgent:
             "supported by the interview record. Distinguish demonstrated "
             "competence from areas where evidence is insufficient. Every "
             "competency assessment must be grounded in the recorded evidence. "
-            "IMPORTANT: Distinguish competencies that were merely addressed "
-            "from competencies that were sufficiently assessed. Use the "
-            "sufficiently_assessed_competencies field in the interview history "
-            "as the authoritative record of assessment coverage. If a required "
-            "competency was never sufficiently assessed, assign it an "
-            "INSUFFICIENT performance rating. Do not assign STRONG or ADEQUATE "
-            "ratings without sufficient supporting evidence. Clearly identify "
-            "insufficient evidence and relevant follow-up areas. Include every "
-            "required role competency in the report, including competencies "
-            "that were never addressed. Do not treat the interview reaching "
-            "its maximum turn limit as proof that all competencies were "
-            "adequately assessed."
+            "If completion_reason is max_turns_reached, explicitly state that "
+            "the interview ended because its turn limit was reached, not because "
+            "all competencies were sufficiently assessed. Do not imply complete "
+            "coverage. Treat every competency in remaining_competencies as "
+            "insufficiently assessed unless the recorded evidence independently "
+            "supports a meaningful assessment. Identify these areas as requiring "
+            "further assessment."
         )
 
     @staticmethod
@@ -223,6 +223,10 @@ class AssessmentReportAgent:
             "<interview_history>\n"
             f"{history_text}\n"
             "</interview_history>\n\n"
+            "<completion_status>\n"
+            f"Completion reason: {request.completion_reason}\n"
+            f"Competencies still requiring evidence: {request.remaining_competencies}\n"
+            "</completion_status>\n\n"
             "Generate an evidence-based final technical interview assessment. "
             "Include every required competency from the role analysis."
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from typing import Literal, TypedDict
 from uuid import UUID
 
 from talentscout.agents.answer_evaluation import AnswerEvaluation
@@ -34,6 +34,12 @@ class InterviewState(TypedDict, total=False):
 
     # Competencies that still need interview evidence.
     remaining_competencies: list[str]
+
+    # The competency the current interview question is intended to assess.
+    current_question_competency: str | None
+
+    # Explains why the interview reached its terminal state.
+    completion_reason: Literal["evidence_sufficient", "max_turns_reached"] | None
 
     # Indicates that the caller has submitted the final interview answer.
     interview_complete: bool

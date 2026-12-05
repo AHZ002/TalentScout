@@ -13,6 +13,7 @@ from talentscout.agents.answer_evaluation import (
 from talentscout.agents.assessment_report import (
     AssessmentReport,
     AssessmentReportAgent,
+    AssessmentReportRequest,
     CompetencyAssessment,
 )
 from talentscout.agents.graph import build_interview_graph
@@ -67,6 +68,36 @@ class FakeRoleCompetencyAgent(RoleCompetencyAgent):
         )
 
 
+class TwoCompetencyRoleAgent(FakeRoleCompetencyAgent):
+    """Return two competencies to test target selection and progression."""
+
+    async def analyze(self, request) -> RoleCompetencyAnalysis:
+        """Add a second competency to the normal deterministic analysis."""
+        analysis = await super().analyze(request)
+        second_competency = CompetencyRequirement(
+            name="Database scalability",
+            description="Ability to design scalable database access.",
+            priority=AssessmentPriority.HIGH,
+            source=RequirementSource.JOB_DESCRIPTION,
+            technologies=["PostgreSQL"],
+            assessment_focus=["Connection pooling", "Query performance"],
+            evidence=[
+                RequirementEvidence(
+                    source=RequirementSource.JOB_DESCRIPTION,
+                    excerpt="Design scalable database access.",
+                )
+            ],
+        )
+        return analysis.model_copy(
+            update={
+                "competencies": [
+                    *analysis.competencies,
+                    second_competency,
+                ]
+            }
+        )
+
+
 class FakeDocumentChunk:
     """Represent the document-chunk fields needed by the graph test."""
 
@@ -110,6 +141,7 @@ class FakeAnswerEvaluationAgent(AnswerEvaluationAgent):
     ) -> None:
         """Initialize the fake evaluator and call tracking."""
         self.call_count = 0
+        self.requests = []
         self.next_action = next_action
 
         self.assessed_competencies = (
@@ -125,6 +157,7 @@ class FakeAnswerEvaluationAgent(AnswerEvaluationAgent):
     async def evaluate(self, request) -> AnswerEvaluation:
         """Return a deterministic answer evaluation."""
         self.call_count += 1
+        self.requests.append(request)
 
         return AnswerEvaluation(
             correctness=EvaluationLevel.STRONG,
@@ -148,10 +181,12 @@ class FakeAssessmentReportAgent(AssessmentReportAgent):
     def __init__(self) -> None:
         """Initialize the fake report agent."""
         self.call_count = 0
+        self.last_request: AssessmentReportRequest | None = None
 
     async def generate(self, request) -> AssessmentReport:
         """Return a deterministic final report."""
         self.call_count += 1
+        self.last_request = request
 
         return AssessmentReport(
             overall_summary="Candidate demonstrated strong backend fundamentals.",
@@ -301,6 +336,7 @@ async def test_interview_graph_handles_initial_and_follow_up_turns() -> None:
     assert second_result["assessed_competencies"] == ["API resilience"]
     assert second_result["sufficiently_assessed_competencies"] == ["API resilience"]
     assert second_result["remaining_competencies"] == []
+    assert evaluation_agent.requests[0].target_competency == "API resilience"
 
     assert second_result["answer_evaluation"].correctness is (EvaluationLevel.STRONG)
 
@@ -323,6 +359,7 @@ async def test_interview_graph_handles_initial_and_follow_up_turns() -> None:
                 "service, and repository layers."
             ),
             "evaluation": second_result["answer_evaluation"],
+            "target_competency": "API resilience",
         }
     ]
 
@@ -367,6 +404,7 @@ async def test_interview_graph_generates_report_when_interview_is_complete() -> 
     result = await graph.ainvoke(final_state)
 
     assert result["interview_complete"] is True
+    assert result["completion_reason"] == "evidence_sufficient"
     assert role_agent.call_count == 1
     assert evaluation_agent.call_count == 1
     assert report_agent.call_count == 1
@@ -530,3 +568,120 @@ async def test_interview_graph_rejects_question_after_failed_retry() -> None:
         await graph.ainvoke(initial_state)
 
     assert llm.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_interview_graph_moves_to_next_unresolved_competency() -> None:
+    """Move to the next competency after sufficient evidence is collected."""
+    role_agent = TwoCompetencyRoleAgent()
+    evaluation_agent = FakeAnswerEvaluationAgent(
+        next_action=InterviewDecision.CONTINUE,
+        assessed_competencies=["API resilience"],
+        sufficiently_assessed_competencies=["API resilience"],
+    )
+    llm = FakeLLM()
+    graph = build_interview_graph(
+        retriever=FakeRetriever(),
+        llm=llm,
+        role_competency_agent=role_agent,
+        answer_evaluation_agent=evaluation_agent,
+    )
+    initial_state: InterviewState = {
+        "job_id": uuid4(),
+        "job_description": "Build reliable Python backend services.",
+    }
+
+    first_result = await graph.ainvoke(initial_state)
+
+    assert first_result["current_question_competency"] == "API resilience"
+
+    result = await graph.ainvoke(
+        {
+            **first_result,
+            "candidate_answer": (
+                "I would implement structured error handling, retries, "
+                "timeouts, and centralized exception responses."
+            ),
+        }
+    )
+
+    assert result["remaining_competencies"] == ["Database scalability"]
+    assert result["current_question_competency"] == "Database scalability"
+    assert evaluation_agent.requests[0].target_competency == "API resilience"
+
+
+@pytest.mark.asyncio
+async def test_interview_graph_keeps_unresolved_competency_as_target() -> None:
+    """Continue probing the same competency while evidence is insufficient."""
+    role_agent = TwoCompetencyRoleAgent()
+    evaluation_agent = FakeAnswerEvaluationAgent(
+        next_action=InterviewDecision.CONTINUE,
+        assessed_competencies=["API resilience"],
+        sufficiently_assessed_competencies=[],
+    )
+    graph = build_interview_graph(
+        retriever=FakeRetriever(),
+        llm=FakeLLM(),
+        role_competency_agent=role_agent,
+        answer_evaluation_agent=evaluation_agent,
+    )
+    initial_state: InterviewState = {
+        "job_id": uuid4(),
+        "job_description": "Build reliable Python backend services.",
+    }
+
+    first_result = await graph.ainvoke(initial_state)
+
+    result = await graph.ainvoke(
+        {
+            **first_result,
+            "candidate_answer": "I would use try/except blocks.",
+        }
+    )
+
+    assert result["remaining_competencies"] == [
+        "API resilience",
+        "Database scalability",
+    ]
+    assert result["current_question_competency"] == "API resilience"
+    assert evaluation_agent.requests[0].target_competency == "API resilience"
+
+
+@pytest.mark.asyncio
+async def test_interview_graph_records_max_turn_completion_reason() -> None:
+    """Record an incomplete assessment when the safety limit is reached."""
+    evaluation_agent = FakeAnswerEvaluationAgent(
+        next_action=InterviewDecision.CONTINUE,
+        assessed_competencies=["API resilience"],
+        sufficiently_assessed_competencies=[],
+    )
+    report_agent = FakeAssessmentReportAgent()
+    graph = build_interview_graph(
+        retriever=FakeRetriever(),
+        llm=FakeLLM(),
+        role_competency_agent=FakeRoleCompetencyAgent(),
+        answer_evaluation_agent=evaluation_agent,
+        assessment_report_agent=report_agent,
+    )
+    state: InterviewState = {
+        "job_id": uuid4(),
+        "job_description": "Build reliable Python backend services.",
+    }
+
+    state = await graph.ainvoke(state)
+    for _ in range(8):
+        state = await graph.ainvoke(
+            {
+                **state,
+                "candidate_answer": "I would use basic exception handling.",
+            }
+        )
+        if state["interview_complete"]:
+            break
+
+    assert state["interview_complete"] is True
+    assert state["completion_reason"] == "max_turns_reached"
+    assert state["remaining_competencies"] == ["API resilience"]
+    assert report_agent.last_request is not None
+    assert report_agent.last_request.completion_reason == "max_turns_reached"
+    assert report_agent.last_request.remaining_competencies == ["API resilience"]
