@@ -5,6 +5,7 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "testing", "production"]
+StorageBackend = Literal["local", "supabase"]
 
 
 class Settings(BaseSettings):
@@ -29,6 +30,15 @@ class Settings(BaseSettings):
         default="postgresql+psycopg://talentscout:talentscout@localhost:5432/talentscout",
         min_length=1,
     )
+
+    # Storage provider used for uploaded guidance documents.
+    storage_backend: StorageBackend = "local"
+
+    # Supabase Storage configuration. These values are required when
+    # storage_backend is set to "supabase".
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    supabase_storage_bucket: str = "talentscout-documents"
 
     # Browser origins allowed to call the API.
     cors_origins: list[str] = Field(
