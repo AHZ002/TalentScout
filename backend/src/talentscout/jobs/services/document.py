@@ -57,6 +57,7 @@ class DocumentService:
             storage_path=storage_path,
             status=DocumentStatus.PROCESSING,
         )
+        document_persisted = False
 
         try:
             extracted_text = await self.processor.extract_text(
@@ -70,6 +71,7 @@ class DocumentService:
             # Persist the document while processing is still in progress.
             # This allows us to retain a FAILED document record if embedding fails.
             document = await self.repository.create(document)
+            document_persisted = True
 
             # Generate vectors for all chunks before marking processing as complete.
             embeddings = await self.embedding_service.embed_many([chunk.text for chunk in chunks])
@@ -102,6 +104,10 @@ class DocumentService:
             # Mark the document as failed when an expected external-processing
             # or document-processing error occurs.
             document.status = DocumentStatus.FAILED
+
+            if document_persisted:
+                return await self.repository.update(document)
+
             return await self.repository.create(document)
 
     async def reembed_missing_chunks(self) -> int:
