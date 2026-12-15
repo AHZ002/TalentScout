@@ -1,166 +1,304 @@
-# TalentScout architecture and deployment audit
+# TalentScout: Implemented Architecture
 
-Repository audit completed **15 December 2026**. This guide describes the checked-out code and the verification performed during the audit.
+This document describes the code that exists today. It deliberately separates the current backend foundation from the future adaptive-interview design.
 
-## Product and current status
+## 1. What the system currently does
 
-TalentScout implements a recruiter dashboard and a candidate interview flow. Recruiters create a role with a title and a Job Description (JD), optionally upload Additional Interview Guidance, start interviews, and review completed assessments. Candidates open a session by its ID, answer one question at a time, and receive the next question or a final report. Postgres persists the session and its evidence across requests.
+TalentScout currently provides a FastAPI backend that can:
 
-The code implements four LLM-backed responsibilities covering role analysis, question generation, answer evaluation, and final assessment. Guidance retrieval is the fifth functional responsibility and runs as a deterministic service inside the graph. LangGraph coordinates transitions. See [Tests and verification](#tests-and-verification) for the scope of the checks.
+- create and retrieve hiring jobs;
+- accept optional **Additional Interview Guidance** files for a job;
+- extract text from TXT and PDF files, split it into chunks, embed those chunks with Jina, and store them in PostgreSQL/pgvector;
+- semantically retrieve guidance chunks for a job; and
+- define a small LangGraph workflow that uses retrieved guidance plus a Job Description and latest answer to generate one question through Groq.
 
-## Repository map
+It does **not** yet expose interview execution through the API, persist interview sessions/answers, evaluate answers, route interview decisions, or generate a candidate report.
+
+## 2. Overall system architecture - CURRENT
+
+```mermaid
+flowchart LR
+    Client[API client] --> API[FastAPI application]
+
+    subgraph Backend[Python backend]
+        API --> JobsAPI[Jobs API routes]
+        API --> GuidanceAPI[Additional Interview Guidance routes]
+        JobsAPI --> JobService[JobService]
+        GuidanceAPI --> DocumentService[DocumentService]
+        JobService --> JobRepo[JobRepository]
+        DocumentService --> DocRepo[DocumentRepository]
+        DocumentService --> ChunkRepo[DocumentChunkRepository]
+        DocumentService --> Storage[LocalStorageService]
+        DocumentService --> Processor[BasicDocumentProcessor]
+        DocumentService --> Chunker[DocumentChunker]
+        DocumentService --> Embedder[JinaEmbeddingService]
+
+        Retriever[DocumentRetriever] --> Embedder
+        Retriever --> ChunkRepo
+        Graph[Standalone LangGraph module] --> Retriever
+        Graph --> LLM[GroqLLMService via LLMService]
+    end
+
+    Storage --> Files[storage/documents]
+    JobRepo --> DB[(PostgreSQL)]
+    DocRepo --> DB
+    ChunkRepo --> DB
+    DB --- Vectors[pgvector VECTOR 1024]
+    Embedder --> Jina[Jina embeddings API]
+    LLM --> Groq[Groq chat API]
+```
+
+Important: `Graph` is implemented as a module, but `api/main.py` does not construct it or expose an interview endpoint yet.
+
+## 3. Major folders and modules
 
 | Path | Responsibility |
 | --- | --- |
-| `backend/src/talentscout/api/` | FastAPI entry point (`api/main.py`), CORS and liveness endpoint. |
-| `backend/src/talentscout/jobs/api/`, `schemas/`, `services/`, `repositories/` under `jobs/` | HTTP contracts and dependency wiring, Pydantic models, use cases, and SQLAlchemy data access for jobs, guidance, and sessions. |
-| `backend/src/talentscout/agents/` | LangGraph nodes and routing, prompt and result models, interview state and JSON serialization. |
-| `backend/src/talentscout/documents/`, `embeddings/`, `storage/`, `llm/` | TXT/PDF extraction and chunking, job-scoped vector retrieval, Jina embeddings, local/Supabase file adapters, and the Groq LLM adapter. |
-| `backend/src/talentscout/config/`, `db/` | Cached Pydantic settings, async SQLAlchemy engine and request-scoped sessions, and typed ORM models. |
-| `backend/migrations/` and `alembic.ini` | Alembic configuration and the PostgreSQL migration chain. |
-| `backend/src/talentscout/scripts/` | Interactive live-provider interview harness and explicit embedding backfill. |
-| `backend/tests/{unit,integration}/` | Service, graph, schema and adapter checks, plus API, database and Jina integration tests. |
-| `frontend/src/` | React SPA. `main.tsx` mounts `App.tsx`. `api.ts` contains the typed fetch client. `App.css` and `index.css` style the views. |
-| `pyproject.toml`, `frontend/package.json`, `frontend/package-lock.json` | Python package and tooling settings, frontend scripts and dependency lock. |
-| `compose.yaml`, `.env.example` | Local PostgreSQL service and backend configuration template. |
+| `backend/src/talentscout/api/` | FastAPI application factory and health endpoint. |
+| `backend/src/talentscout/jobs/api/` | HTTP endpoints for jobs and Additional Interview Guidance. |
+| `backend/src/talentscout/jobs/services/` | Application logic that coordinates repositories and deterministic processing services. |
+| `backend/src/talentscout/jobs/repositories/` | SQLAlchemy database queries and persistence operations. |
+| `backend/src/talentscout/jobs/schemas/` | Pydantic input/output contracts for the API. |
+| `backend/src/talentscout/db/` | Async SQLAlchemy engine/session setup and ORM models. |
+| `backend/src/talentscout/documents/` | Extraction interface/implementation, chunking, and vector retrieval. |
+| `backend/src/talentscout/embeddings/` | Embedding abstraction and Jina implementation. |
+| `backend/src/talentscout/llm/` | LLM abstraction and Groq implementation. |
+| `backend/src/talentscout/agents/` | Current `InterviewState` and one-node LangGraph workflow. |
+| `backend/src/talentscout/storage/` | Storage abstraction and local filesystem implementation. |
+| `backend/src/talentscout/scripts/` | Re-embeds existing chunks that have no embedding. |
+| `backend/migrations/` | Alembic history for jobs, documents, chunks, legacy context, and the 1024-vector dimension. |
+| `backend/tests/` | Unit tests plus integration tests for PostgreSQL, Jina, pgvector, and API routes. |
 
-The backend uses Python 3.12, FastAPI, Pydantic v2, SQLAlchemy async with Psycopg 3, Alembic, PostgreSQL with pgvector, LangGraph, Groq, HTTPX, and pypdf. The frontend uses React 19, TypeScript 6, Vite 8, plain CSS, and ESLint. The frontend lockfile declares a Vite Node range of `^20.19.0 || >=22.12.0`.
+## 4. Request/data flow
 
-## Application workflows
+### Shared request path
 
-### Recruiter and candidate UI
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant R as FastAPI route
+    participant S as Service
+    participant Repo as Repository
+    participant DB as PostgreSQL
 
-The default SPA view lists and creates roles, shows guidance metadata and job-scoped interview history, and launches an interview. A successful launch sets the hash to `#/interviews/{session_id}`. That view fetches the persisted state on load, submits answers, and displays the final report. Completed reports also appear in recruiter history. The frontend types describe successful API responses at compile time. The fetch client parses error details and trusts successful response JSON at runtime.
+    C->>R: HTTP request
+    R->>R: Pydantic validation and dependency injection
+    R->>S: application operation
+    S->>Repo: persistence/query operation
+    Repo->>DB: async SQLAlchemy query or flush
+    DB-->>Repo: ORM data
+    Repo-->>S: ORM data
+    S-->>R: result
+    R-->>C: Pydantic response
+    Note over R,DB: get_session commits after a successful request;<br/>it rolls back if an exception escapes.
+```
 
-FastAPI routes delegate to services, which coordinate repositories and providers. FastAPI dependencies supply a shared request-scoped `AsyncSession`. Repositories flush or query, and the session dependency commits on success or rolls back when the request raises.
+### Job creation, step by step
 
-### Job onboarding and optional guidance
+1. A client sends `POST /jobs` with `title` and `description`.
+2. FastAPI validates the body as `JobCreate`. The schema has `extra="forbid"`, so `company_context` and other unknown inputs are rejected.
+3. `get_job_service` creates `JobRepository` with the async request session.
+4. `JobService.create_job` creates a `Job` ORM object.
+5. `JobRepository.create` adds it to the session, flushes, refreshes, and returns it.
+6. `get_session` commits after the endpoint returns successfully; FastAPI serializes `JobResponse`.
 
-1. Job creation accepts `title` (1 to 200 characters) and `description` (the JD). Jobs start as `draft`. The old database column `jobs.company_context` is mapped as `legacy_company_context` for historical data. The input schema rejects that field and the current UI, public response, and interview workflow omit it.
-2. The guidance endpoint accepts multipart `file` and stores bytes through `StorageService`. Local storage writes under `storage/documents/` relative to the backend working directory. The Supabase adapter writes to the configured bucket using the backend service-role key.
-3. The request extracts UTF-8 text from `text/plain` or text from `application/pdf`, then chunks the extracted text into 1,000-character windows with 150-character overlap. Jina produces one vector per chunk using `jina-embeddings-v5-text-small` by default. The current API implementation makes those embedding calls sequentially and checks the returned dimensions.
-4. The upload flow uses `processing`, `completed`, and `failed` document statuses. The model also defines `pending` as its default. The upload path records certain extraction or embedding failures as `failed` metadata, which the POST can return with HTTP 201. It writes the source file before processing, and the storage write is outside the database transaction.
-5. Retrieval scopes chunks to the selected job and ranks them by pgvector cosine distance. A job with no chunks skips the query-embedding request. The current dependency still constructs a Jina client and requires its API key even for a JD-only interview.
+`GET /jobs/{job_id}` follows the same route -> service -> repository pattern. The repository executes a `SELECT`; the route returns 404 if no job exists.
 
-### Adaptive interview and report
+### Additional Interview Guidance request flow
 
-1. Starting an interview snapshots the selected JD into an `in_progress` database row. The graph retrieves up to five chunks using the JD and calls the Role & Competency Agent. The structured role analysis includes competency priorities and supporting excerpts with source labels for JD, guidance, or both.
-2. The Question Agent initially reuses the retrieved context. On later turns it retrieves fresh guidance using the JD and the latest answer. It selects the first remaining competency in role-analysis order, falling back to the first competency when needed. Its prompt includes the target, role analysis, guidance, completed turns, latest evaluation, and gaps. The graph enforces a 500-character limit and gives one corrective retry when the returned question is blank or oversized. A missing response body can fail in the Groq adapter before this check.
-3. Submitting an answer reloads and validates state. The Answer Evaluation Agent returns a structured assessment with evidence, gaps, competency coverage, and a routing recommendation. The graph validates competency names, records the question, answer, target, and evaluation, and recomputes which competencies still require evidence.
-4. Conditional graph edges continue the interview or generate a report. Early completion requires both an evaluator recommendation to complete and sufficient evidence across all tracked competencies. The eight-evaluated-turn cap can finish an incomplete assessment. The report includes per-competency performance and evidence, an overall summary, strengths, gaps, follow-up areas, and confidence. For unresolved competencies, the report code explicitly records insufficient evidence.
-5. Start and submit requests run the graph to a question or report and save the validated state. Postgres JSONB is the durable state store. A conditional SQL update compares the previous JSON snapshot and in-progress status before writing, protecting against concurrent overwrites. Concurrent requests can still do duplicate provider work, and a late retry carries only answer text without an expected question or turn identifier.
+```mermaid
+flowchart TD
+    Upload[POST guidance file] --> Route[create_guidance_document route]
+    Route --> Factory[get_document_service]
+    Factory --> Service[DocumentService.create_guidance_document]
+    Service --> Save[LocalStorageService.save]
+    Service --> Extract[BasicDocumentProcessor.extract_text]
+    Service --> Split[DocumentChunker.chunk]
+    Service --> PersistDoc[DocumentRepository.create]
+    Service --> Embed[JinaEmbeddingService.embed_many]
+    Service --> PersistChunks[DocumentChunkRepository.create_many]
+    PersistDoc --> Docs[(documents table)]
+    PersistChunks --> Chunks[(document_chunks table)]
+    Embed --> Jina[Jina API]
+    Save --> Disk[storage/documents]
+    Service --> Status[completed or failed status]
+```
 
-Role analysis, evaluation, and reports use strict JSON Schema requests to Groq and Pydantic validation of the result. The Groq adapter has configurable timeouts, bounded retries for selected transient errors, and structured API error responses. Retrieval and question validation have separate failure paths. Supporting excerpts are model-produced text. Report guards check competency coverage and sufficiency, while exact transcript attribution and model output quality still require evaluation.
+1. The client uploads a file to `POST /jobs/{job_id}/additional-interview-guidance`.
+2. The route builds concrete dependencies: local storage, basic processor, chunker, document repositories, and Jina embedder.
+3. `LocalStorageService` writes the original bytes under a generated UUID-based filename, preserving the original extension.
+4. `BasicDocumentProcessor` reads UTF-8 plain text or extracts PDF page text using `pypdf`.
+5. `DocumentChunker` makes overlapping character chunks: 1,000 characters with a 150-character overlap.
+6. A `Document` row is created with status `processing`.
+7. Each chunk is embedded, then `DocumentChunk` rows are written with their text, index, and vector.
+8. The document becomes `completed` only after chunk embedding/storage succeeds. Handled decoding, processing, embedding, and HTTP failures result in `failed`.
 
-### HTTP API
+The route itself does not first fetch the job. The database foreign key from `documents.job_id` to `jobs.id` is the relationship constraint when the document is persisted.
 
-| Method | Route | Behavior |
+## 5. Additional Interview Guidance RAG pipeline - CURRENT
+
+```mermaid
+flowchart LR
+    Guidance[Optional TXT or PDF guidance] --> Extract[Extract readable text]
+    Extract --> Chunk[Split into overlapping chunks]
+    Chunk --> EmbedUpload[Create 1024-dimension Jina embeddings]
+    EmbedUpload --> Store[(PostgreSQL document_chunks<br/>text + VECTOR 1024)]
+
+    Query[JD plus latest candidate answer] --> EmbedQuery[Embed retrieval query with Jina]
+    EmbedQuery --> Search[Job-scoped pgvector cosine-distance search]
+    Store --> Search
+    Search --> Context[Up to five chunk texts]
+    Context --> Prompt[Interviewer prompt]
+```
+
+`DocumentRetriever.retrieve(job_id, query, limit=5)` is the retrieval capability. It rejects blank queries, embeds the query through `EmbeddingService`, then asks `DocumentChunkRepository.search` for the closest chunks belonging to that job. The repository joins a chunk to its document, filters by `document.job_id`, and orders by `embedding.cosine_distance(...)`.
+
+This is RAG: retrieved source text is inserted into the question-generation prompt instead of expecting the LLM to know private company guidance on its own.
+
+## 6. Current LangGraph flow - CURRENT
+
+```mermaid
+flowchart LR
+    Start([START]) --> Interviewer[interviewer node<br/>InterviewerAgent.generate_question]
+    Interviewer --> End([END])
+
+    Interviewer --> Query[Build retrieval query from JD<br/>and optional latest answer]
+    Query --> Retrieve[DocumentRetriever.retrieve]
+    Retrieve --> Context[retrieved_context]
+    Context --> BuildPrompt[Build prompt with JD, guidance,<br/>and latest answer]
+    BuildPrompt --> Generate[LLMService.generate]
+    Generate --> Question[current_question]
+```
+
+`build_interview_graph` creates exactly one node named `interviewer` and two edges: `START -> interviewer -> END`.
+
+The node reads `InterviewState`:
+
+- `job_id`
+- `job_description`
+- optional `candidate_answer` (only the latest answer)
+- writes `retrieved_context`
+- writes `current_question`
+
+The node calls `DocumentRetriever` directly, then calls whichever `LLMService` implementation is injected. `GroqLLMService` is the provided implementation. There is no branching, session persistence, answer evaluation, or report generation in this graph.
+
+## 7. Important component map
+
+| File | Class / important functions | Responsibility | Main dependencies |
+| --- | --- | --- | --- |
+| `api/main.py` | `create_app`, `app` | Creates FastAPI and registers health, jobs, and guidance routers. | `Settings`, three routers. |
+| `jobs/api/routes.py` | `create_job`, `get_job`, `get_job_service` | Job HTTP contract and 404 handling. | FastAPI DI, `JobService`, `JobCreate`, `JobResponse`. |
+| `jobs/services/job.py` | `JobService.create_job`, `get_job` | Small application layer for jobs. | `JobRepository`, `Job` model. |
+| `jobs/repositories/job.py` | `JobRepository.create`, `get_by_id` | SQLAlchemy persistence and lookup for `jobs`. | `AsyncSession`, `Job`. |
+| `jobs/api/documents.py` | `get_document_service`, create/list/get guidance functions | Guidance HTTP contract and concrete dependency assembly. | `DocumentService`, storage, processor, chunker, repositories, Jina. |
+| `jobs/services/document.py` | `DocumentService.create_guidance_document`, `reembed_missing_chunks` | Coordinates the upload-processing pipeline and document status. | Storage, processor, chunker, repositories, `EmbeddingService`. |
+| `jobs/repositories/document.py` | `DocumentRepository` | Creates, reads, updates, and lists document metadata. | `AsyncSession`, `Document`. |
+| `jobs/repositories/document_chunk.py` | `create_many`, `list_without_embeddings`, `search` | Stores chunks and performs job-scoped vector search. | `AsyncSession`, `DocumentChunk`, pgvector SQLAlchemy support. |
+| `documents/processors/basic.py` | `BasicDocumentProcessor.extract_text` | Extracts text from TXT/PDF uploads. | `pypdf`, `DocumentProcessor`. |
+| `documents/chunker.py` | `DocumentChunker.chunk` | Deterministically creates overlapping text chunks. | No external service. |
+| `documents/retriever.py` | `DocumentRetriever.retrieve` | Turns a query into a vector search and returns chunks. | `EmbeddingService`, `DocumentChunkRepository`. |
+| `embeddings/service.py`, `embeddings/jina.py` | `EmbeddingService`; `JinaEmbeddingService.embed` | Provider abstraction and Jina HTTP implementation; validates dimension. | `httpx`, settings, Jina API. |
+| `llm/service.py`, `llm/groq.py` | `LLMService`; `GroqLLMService.generate` | Provider abstraction and Groq question-generation implementation. | `AsyncGroq`, settings. |
+| `agents/state.py`, `agents/graph.py` | `InterviewState`; `InterviewerAgent.generate_question`; `build_interview_graph` | Defines the current one-node LangGraph question flow. | LangGraph, `DocumentRetriever`, `LLMService`. |
+| `db/session.py` | `create_engine`, `get_session` | Async engine, session factory, commit/rollback lifecycle. | SQLAlchemy async, `Settings`. |
+| `db/models/*.py` | `Job`, `Document`, `DocumentChunk` | Maps the three persisted concepts to database tables. | SQLAlchemy ORM, pgvector for chunk embeddings. |
+| `storage/local.py` | `LocalStorageService.save`, `delete` | Development/local file storage implementation. | `pathlib`, `StorageService`. |
+
+## 8. Technical concepts demonstrated
+
+### FastAPI and Pydantic
+
+FastAPI maps HTTP endpoints to async Python functions. Pydantic schemas validate input and serialize output. Dependency injection provides request-scoped services and database sessions without constructing them in every endpoint.
+
+### Async SQLAlchemy, repositories, and services
+
+`AsyncSession` avoids blocking the event loop while the backend waits for PostgreSQL. Repositories contain SQLAlchemy access patterns; services coordinate business operations across repositories and other capabilities. This keeps API routes thin and makes components independently testable.
+
+### Embeddings, pgvector, and RAG
+
+An embedding is a numeric representation of text. Jina returns vectors with 1,024 dimensions, matching the `VECTOR(1024)` database column. pgvector compares vectors by cosine distance, which lets the system find semantically related guidance chunks even when wording differs.
+
+RAG combines that retrieved text with an LLM prompt. Here, the retriever is deterministic code; it is a capability used by the interviewer rather than an unnecessary LLM agent.
+
+### Provider abstractions
+
+`EmbeddingService`, `LLMService`, `DocumentProcessor`, and `StorageService` are abstract interfaces. The current concrete providers are Jina, Groq, basic TXT/PDF processing, and local disk. This limits provider-specific code to small modules.
+
+### LangGraph state
+
+LangGraph is used to declare nodes, edges, and a shared state object. The current graph proves the integration pattern, but its state is not yet a complete persistent interview memory.
+
+### Migrations and configuration
+
+Alembic migrations describe database schema history. `Settings` loads validated configuration from `.env` using the `TALENTSCOUT_` prefix, including database URL, Jina key/model/dimensions, and Groq key/model.
+
+## 9. Data model and API surface - CURRENT
+
+| Stored model | Purpose | Key data |
 | --- | --- | --- |
-| GET | `/health` | Process liveness. Returns `{"status":"ok"}`. |
-| GET, POST | `/jobs` | List newest first or create a job. |
-| GET | `/jobs/{job_id}` | Get a job by ID. |
-| GET, POST | `/jobs/{job_id}/additional-interview-guidance` | List guidance metadata or upload a file and process it in the request. |
-| GET | `/jobs/{job_id}/additional-interview-guidance/{document_id}` | Get job-scoped document metadata. |
-| GET, POST | `/jobs/{job_id}/interviews` | List newest-first session summaries with reports or start a session and get the first question. |
-| GET | `/interviews/{session_id}` | Get candidate-facing state and the completed report, when available. |
-| POST | `/interviews/{session_id}/answers` | Accept a nonblank `candidate_answer` and return the next state. Completed sessions and concurrent changes can return 409. |
+| `Job` / `jobs` | Hiring role being screened for. | UUID, title, required description, status, timestamps. |
+| `Document` / `documents` | Optional Additional Interview Guidance file metadata. | Job FK, filename, MIME type, storage path, processing status. |
+| `DocumentChunk` / `document_chunks` | Searchable text fragment. | Document FK, chunk index, text, optional `VECTOR(1024)` embedding. |
 
-FastAPI exposes `/docs` and `/openapi.json`. The routes currently have no user authentication or recruiter/candidate authorization. Job and session IDs identify records. The dashboard disables launch for closed jobs in the UI, while the API's start service checks job existence without enforcing job status.
+Implemented endpoints:
 
-## Database and migrations
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Returns `{ "status": "ok" }`. |
+| `POST` | `/jobs` | Creates a job from title and required Job Description. |
+| `GET` | `/jobs/{job_id}` | Reads a job. |
+| `POST` | `/jobs/{job_id}/additional-interview-guidance` | Uploads optional guidance. |
+| `GET` | `/jobs/{job_id}/additional-interview-guidance` | Lists a job's guidance documents. |
+| `GET` | `/jobs/{job_id}/additional-interview-guidance/{document_id}` | Reads one guidance document's metadata. |
 
-| Table | Stored data and relationships |
+## 10. Architectural decisions reflected in code
+
+- **The Job Description is required.** `JobCreate` requires `description`, so every job has the baseline input for future competency reasoning.
+- **Additional Interview Guidance is optional.** It is uploaded separately and is used for extra assessment priorities, not required to create a job.
+- **No Short Company Context field.** New job requests reject unknown `company_context`. The physical historical database column remains mapped as `legacy_company_context` only to preserve existing data; the current API and graph do not use it.
+- **RAG work is deterministic infrastructure.** Extraction, chunking, embeddings, storage, and vector search live in services/repositories rather than becoming artificial LLM agents.
+- **Provider code is isolated.** Jina and Groq are behind interfaces, supporting a future provider change without rewriting services/agents.
+- **Local storage is an implementation choice for the current stage.** `LocalStorageService` satisfies the storage interface; a future object-store provider can use the same interface.
+- **The model is asynchronous end to end where external/database APIs are involved.** Routes, services, repositories, Jina HTTP calls, Groq calls, and SQLAlchemy sessions use async APIs.
+
+## 11. FUTURE / PLANNED five-agent architecture
+
+The following is the intended architecture, not the current implementation.
+
+```mermaid
+flowchart TD
+    JD[Required Job Description] --> Role[1. Role and Competency Agent]
+    Guidance[Optional Additional Interview Guidance] --> Retrieval[2. Guidance Retrieval responsibility<br/>deterministic RAG capability]
+    Guidance --> Role
+
+    Role --> Competencies[Structured competency requirements]
+    Competencies --> Interview[3. Interview and Question Agent]
+    Retrieval --> Interview
+    State[Persistent interview state<br/>questions, answers, evidence, gaps] --> Interview
+
+    Interview --> Question[Adaptive question]
+    Question --> Answer[Candidate answer]
+    Answer --> Evaluation[4. Answer Evaluation Agent]
+    Evaluation --> Evidence[Structured evidence and gaps]
+    Evidence --> Router{Decision Router<br/>orchestration, not an agent}
+    Router -->|continue| Interview
+    Router -->|finish| Report[5. Assessment and Report Agent]
+    Evidence --> Report
+    Report --> Assessment[Evidence-based candidate assessment]
+
+    classDef future fill:#fff7d6,stroke:#b7791f,color:#3f2d00;
+    class Role,Retrieval,Interview,Evaluation,Report,Router future;
+```
+
+The target has five meaningful responsibilities. The retrieval responsibility should still use the deterministic RAG capability shown above; the decision router coordinates state transitions and should not be counted as a sixth agent.
+
+## 12. Current versus future summary
+
+| CURRENTLY IMPLEMENTED | PLANNED / FUTURE |
 | --- | --- |
-| `jobs` | UUID, title, JD, legacy context, `draft/active/closed` status and timestamps. |
-| `documents` | UUID, job FK, original filename, content type, storage path, status and timestamps. |
-| `document_chunks` | UUID, document FK, chunk order, text, nullable `vector(1024)` and creation timestamp. |
-| `interview_sessions` | UUID, job FK, `in_progress/completed` status, JSONB state and timestamps. State includes the JD snapshot, competencies, questions, answers, evaluations, retrieval context and report. |
+| Jobs, optional guidance uploads, local storage, TXT/PDF extraction, chunking, Jina embeddings, pgvector search. | Structured role/competency analysis. |
+| One standalone LangGraph node that retrieves context and generates one free-form question. | Persistent interview sessions, question/answer history, and competency evidence. |
+| Groq and Jina provider integrations behind basic interfaces. | Answer evaluation, adaptive decision routing, and evidence-based reporting. |
+| API endpoints for jobs and guidance metadata. | API/UI flows for interviewing candidates and retrieving final assessments. |
 
-Foreign keys cascade from job to guidance and sessions and from guidance to chunks. Database cascades do not remove stored files. The schema indexes the foreign keys used by the lookup paths. Vector search currently orders by exact cosine distance, with no approximate vector index declared.
-
-The single Alembic chain creates jobs (`34633b62a618`), adds legacy company context (`d688fe14a740`), creates documents (`d08617136b76`) and initial 1,536-dimensional chunks (`a963e816ac36`), changes the column to 1,024 dimensions (`9e08e12d2be9`), and creates sessions (`c8e8e2f1523b`, current repository head). Provision the database with the `vector` extension visible to the migration role before running migrations. The Compose image supplies pgvector binaries, but the migration chain contains no `CREATE EXTENSION` step. The dimension change issues a direct type alteration. Verify compatibility and plan re-embedding before applying it to a database with legacy vectors.
-
-## Configuration and deployment
-
-| Setting | Meaning |
-| --- | --- |
-| `TALENTSCOUT_DATABASE_URL` | Backend and Alembic use a `postgresql+psycopg://` DSN. Settings and `.env.example` default to the local Compose DB. The example also includes a commented Supabase session pooler DSN. |
-| `TALENTSCOUT_STORAGE_BACKEND` | `local` by default, or `supabase`. Supabase mode requires `TALENTSCOUT_SUPABASE_URL`, `TALENTSCOUT_SUPABASE_SERVICE_ROLE_KEY` and a provisioned bucket named by `TALENTSCOUT_SUPABASE_STORAGE_BUCKET` (default `talentscout-documents`). |
-| `TALENTSCOUT_JINA_API_KEY`, `TALENTSCOUT_EMBEDDING_MODEL`, `TALENTSCOUT_EMBEDDING_DIMENSIONS` | Jina credentials and model settings. Model and stored-vector dimensions must agree with the schema. |
-| `TALENTSCOUT_GROQ_API_KEY`, `TALENTSCOUT_LLM_MODEL` | Groq credentials and model (default `openai/gpt-oss-20b`). `TALENTSCOUT_LLM_*` also controls timeouts, retries, backoff and structured completion budget. The settings default for the budget is 4,096 tokens and the example sets 2,048. |
-| `TALENTSCOUT_APP_NAME`, `TALENTSCOUT_APP_VERSION`, `TALENTSCOUT_ENVIRONMENT`, `TALENTSCOUT_DEBUG` | API metadata and environment settings. |
-| `TALENTSCOUT_CORS_ORIGINS` | JSON array of allowed browser origins. Defaults to localhost and 127.0.0.1 on port 5173. Current middleware allows GET, POST and OPTIONS and the Content-Type header, with credentials disabled. |
-| `VITE_API_BASE_URL` | Public frontend API URL injected at build time. Defaults to `http://127.0.0.1:8000`. Set it via frontend environment configuration or the build environment. Keep backend credentials out of frontend variables. |
-
-Settings load `.env` relative to the backend process working directory. Run backend commands from the root. The root `.env` and `frontend/.env` are ignored by Git. Use `.env.example` as a reference without committing secrets.
-
-- **Checked-in infrastructure.** Compose defines one service, `postgres`, using `pgvector/pgvector:pg18`, host port 5432, a named persistent volume and a `pg_isready` health check. Backend and frontend run separately. The repository has no app Dockerfiles, release pipeline or hosting manifest. `npm run build` emits a static site to `frontend/dist` by default.
-- **Observed local configuration.** The root dotenv file points to a Supabase PostgreSQL pooler with SSL required, selects local file storage and has values present for Groq and Jina credentials. The frontend dotenv file points to a local API. These are configuration observations. Database hosting and uploaded-file storage are independent.
-- **Deployment verification pending.** Live database connectivity, deployed migration revision, vector extension and row counts, bucket availability, live Groq/Jina calls, browser end-to-end behavior, and any publicly hosted frontend or backend remain unverified in this audit. Docker Compose parsed the service definition. The sandbox account could not query the Docker daemon.
-
-## Development commands
-
-From the repository root in PowerShell. Create the environment on a fresh checkout and copy the template only if `.env` is absent.
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-if (!(Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
-```
-
-For a local DB, configure `TALENTSCOUT_DATABASE_URL` for the Compose instance before running Alembic. After starting it, confirm the extension exists or provision it on the intended development database. For a managed development database, use that database's migration-capable connection and confirm its extension and privileges.
-
-```powershell
-docker compose up -d postgres
-docker compose exec postgres psql -U talentscout -d talentscout -c "CREATE EXTENSION IF NOT EXISTS vector"
-.\.venv\Scripts\python.exe -m alembic heads
-.\.venv\Scripts\python.exe -m alembic current
-.\.venv\Scripts\python.exe -m alembic upgrade head
-.\.venv\Scripts\python.exe -m uvicorn talentscout.api.main:app --reload --app-dir backend/src
-```
-
-In a second terminal, install from the frontend lockfile and start Vite. Open the URL printed by Vite, normally `http://localhost:5173`. Alembic, pytest and CLI scripts account for Psycopg's Selector event-loop requirement on Windows. Verify the event loop when changing how Uvicorn is launched on Windows.
-
-```powershell
-cd frontend
-npm ci
-npm run dev
-```
-
-## Tests and verification
-
-Run the backend commands from the root. Run the npm commands from `frontend/`.
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -m "not integration"
-.\.venv\Scripts\python.exe -m ruff check .
-.\.venv\Scripts\python.exe -m mypy backend/src
-.\.venv\Scripts\python.exe -m mypy backend/src backend/tests
-npm run lint
-npm run build
-```
-
-Use `.\.venv\Scripts\python.exe -m pytest -m integration` against a dedicated, migrated test database with pgvector and a valid Jina key. The suite creates test records and uploads files. Use local document storage for the existing document API integration test because its cleanup removes a filesystem path. Interview API integration tests use the actual database and substitute the graph dependency. Plain `pytest` includes the integration suite. Frontend verification currently uses ESLint, TypeScript/Vite build, and browser smoke testing as applicable. There is no configured frontend test runner.
-
-For manual verification with real providers, `.\.venv\Scripts\python.exe -m talentscout.scripts.run_real_interview` runs the graph interactively and prints agent output without writing database records. It selects an existing job with guidance unless `TALENTSCOUT_TEST_JOB_ID` is supplied through the process environment. It bypasses the HTTP session layer. Use the UI or API to verify actual persistence and retrieval. The separate `talentscout.scripts.reembed_missing_chunks` module **writes** embeddings for existing NULL-vector rows in the configured database.
-
-| Check | Audit result |
-| --- | --- |
-| Backend unit suite | 64 passed. 9 integration tests deselected. The first run hit Windows permissions in pytest's default temp directory. A rerun using a fresh workspace temp path passed with the same tests. |
-| Ruff | Passed for the repository. |
-| Strict Mypy | Backend source passed across 57 files. Including `backend/tests` reported 40 existing errors in 7 test files, mostly fixture annotations, test doubles, and typed payloads. |
-| Frontend | ESLint and the TypeScript/Vite production build passed. |
-| Alembic and Compose | One repository migration head (`c8e8e2f1523b`). Offline upgrade SQL generated successfully. Compose listed `postgres`. Neither check establishes live migration state. |
-| Integration and deployment | The 9 integration tests and live browser/provider checks were outside the executed audit. No database migrations or cloud writes were performed. |
-
-## Remaining known work
-
-- **Before public exposure.** Define and enforce recruiter, candidate, and tenant access. The API can currently return jobs, guidance metadata and interview reports without an identity check. Define candidate report visibility, handling of interview evidence sent to providers, and retention/deletion rules for transcripts and source files.
-- **Deploy and verify.** Establish the intended hosting environments, build-time frontend API URL, API CORS settings, app startup configuration, database extension and migration procedure, and durable file storage. Run a clean-database rehearsal, the integration suite, and a real recruiter-to-candidate smoke test with and without guidance. `/health` currently validates process liveness only.
-- **Harden upload and retrieval behavior.** Upload reads the full file and performs extraction and embedding in the request. The code has no explicit size limit, OCR path, or upload retry workflow. Empty extracted text can produce a `completed` document with no chunks. Storage is saved before database validation, so errors can leave an unreferenced file. Verify malformed-file handling and define cleanup. Retrieval currently applies no document-status filter, explicit NULL-vector filter, or minimum relevance threshold. Assess whether initial JD-based retrieval misses company priorities that appear only in guidance.
-- **Harden interview operations and evaluation.** Define retry semantics for submissions after a lost response, review error handling beyond Groq failures, and measure provider latency and evidence quality. Exercise stored-state compatibility and real concurrency. Candidate identity and invite lifecycle, job lifecycle mutations, and pagination are absent from the present workflow.
-- **Restore the quality baseline.** Resolve test-suite Mypy findings without weakening strict source checks. The first deployment-readiness verification on an isolated, migrated database is the highest-value next step before additional features.
-
-## Documentation history
-
-The root [README.md](README.md) provides the project overview and local quick start. `frontend/README.md` mostly describes the Vite template. This audit supersedes the previous backend-only architecture document, which remains available in Git history. The four `interview-*-audit.txt` files are source snapshots. The older `Agents.md` recorded an earlier Jina checkpoint with 17 embedded chunks and 19 passing tests. Those historical figures do not establish current database contents or current test coverage.
+When explaining the project today: describe it as a solid backend and RAG foundation with an initial question-generation graph, not as a completed multi-agent technical-screening platform.
