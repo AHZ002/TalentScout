@@ -14,6 +14,7 @@ import {
   type InterviewSessionSummary,
   type Job,
 } from "./api";
+import { MarkdownText } from "./MarkdownText";
 import "./App.css";
 
 function errorMessage(error: unknown): string {
@@ -46,7 +47,7 @@ function AssessmentList({
       {items.length > 0 ? (
         <ul className="assessment-list">
           {items.map((item, index) => (
-            <li key={`${index}-${item}`}>{item}</li>
+            <li key={`${index}-${item}`}><MarkdownText>{item}</MarkdownText></li>
           ))}
         </ul>
       ) : (
@@ -73,7 +74,7 @@ function AssessmentReportView({ report }: { report: AssessmentReport }) {
         </div>
       </header>
 
-      <p className="assessment-summary">{report.overall_summary}</p>
+      <MarkdownText className="assessment-summary">{report.overall_summary}</MarkdownText>
 
       <section className="assessment-section">
         <h3>Competency breakdown</h3>
@@ -82,7 +83,7 @@ function AssessmentReportView({ report }: { report: AssessmentReport }) {
           {report.competency_assessments.map((assessment) => (
             <article className="competency-card" key={assessment.name}>
               <div className="competency-heading">
-                <h4>{assessment.name}</h4>
+                <h4><MarkdownText inline>{assessment.name}</MarkdownText></h4>
 
                 <span
                   className={`rating-badge rating-${assessment.performance}`}
@@ -98,7 +99,7 @@ function AssessmentReportView({ report }: { report: AssessmentReport }) {
                   {assessment.evidence.length > 0 ? (
                     <ul className="assessment-list">
                       {assessment.evidence.map((item, index) => (
-                        <li key={`${index}-${item}`}>{item}</li>
+                        <li key={`${index}-${item}`}><MarkdownText>{item}</MarkdownText></li>
                       ))}
                     </ul>
                   ) : (
@@ -114,7 +115,7 @@ function AssessmentReportView({ report }: { report: AssessmentReport }) {
                   {assessment.gaps.length > 0 ? (
                     <ul className="assessment-list">
                       {assessment.gaps.map((item, index) => (
-                        <li key={`${index}-${item}`}>{item}</li>
+                        <li key={`${index}-${item}`}><MarkdownText>{item}</MarkdownText></li>
                       ))}
                     </ul>
                   ) : (
@@ -264,7 +265,7 @@ useEffect(() => {
               <>
                 <h1 className="question-heading">Your next question</h1>
                 {session.current_question ? (
-                  <div className="question-card">{session.current_question}</div>
+                  <MarkdownText className="question-card">{session.current_question}</MarkdownText>
                 ) : (
                   <div className="alert error">
                     The interview has no current question. Please contact the recruiter.
@@ -556,7 +557,7 @@ const loadJobs = useCallback(async () => {
                 <span className="job-icon">TS</span>
                 <span className="job-copy">
                   <strong>{job.title}</strong>
-                  <span className="muted">{job.description}</span>
+                  <MarkdownText className="muted" inline>{job.description}</MarkdownText>
                 </span>
                 <span className="status-pill">{job.status}</span>
               </button>
@@ -601,7 +602,7 @@ const loadJobs = useCallback(async () => {
                   <span className="status-pill">{selectedJob.status}</span>
                 </div>
               </div>
-              <p className="description">{selectedJob.description}</p>
+              <MarkdownText className="description">{selectedJob.description}</MarkdownText>
 
               <div className="divider" />
 

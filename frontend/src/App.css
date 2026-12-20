@@ -333,8 +333,6 @@ textarea {
   margin: 18px 0 0;
   color: var(--muted);
   line-height: 1.7;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .divider {
@@ -536,7 +534,60 @@ textarea {
   background: var(--soft);
   font-size: 1.05rem;
   line-height: 1.75;
-  white-space: pre-wrap;
+}
+
+.markdown-content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.markdown-content :where(p, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6) {
+  margin: 0;
+}
+
+.markdown-content :where(p, ul, ol, blockquote, pre, h1, h2, h3, h4, h5, h6) + * {
+  margin-top: 0.65em;
+}
+
+.markdown-content :where(p) {
+  white-space: pre-line;
+}
+
+.markdown-content :where(h1, h2, h3, h4, h5, h6) {
+  color: var(--text-h);
+  font: inherit;
+  font-weight: 700;
+  letter-spacing: inherit;
+}
+
+.markdown-content :where(ul, ol) {
+  padding-inline-start: 1.4em;
+}
+
+.markdown-content :where(blockquote) {
+  padding-inline-start: 0.8em;
+  border-inline-start: 3px solid var(--border);
+}
+
+.markdown-content code,
+.markdown-inline code {
+  display: inline;
+  padding: 0.08em 0.25em;
+  font-size: 0.9em;
+}
+
+.markdown-content pre {
+  overflow-x: auto;
+  padding: 0.7em;
+  border-radius: 8px;
+  background: var(--code-bg);
+  overflow-wrap: normal;
+}
+
+.markdown-content pre > code {
+  display: block;
+  padding: 0;
 }
 
 .answer-form {
