@@ -42,3 +42,8 @@ storage/documents/
 
 # Pytest-generated files
 backend/.pytest-unit/
+
+# Local project documentation
+/AGENTS.md
+/Agents.md
+/ARCHITECTURE.md

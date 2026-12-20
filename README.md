@@ -67,8 +67,8 @@ From the root, run the backend unit tests, lint, and source type checks.
 .\.venv\Scripts\python.exe -m mypy backend/src
 ```
 
-From `frontend/`, run `npm run lint` and `npm run build`. Use a dedicated test database for the [integration suite](ARCHITECTURE.md#tests-and-verification).
+From `frontend/`, run `npm run lint` and `npm run build`. For integration tests, use a dedicated PostgreSQL test database with pgvector and the migrations applied. Set the test database URL and a valid Jina key, use local document storage, and run `.\.venv\Scripts\python.exe -m pytest -m integration` from the root.
 
 ## Deployment status
 
-Compose provides PostgreSQL for local development. The API and frontend run separately. The application currently lacks recruiter and candidate authorization, so keep development instances private. See the [architecture and deployment audit](ARCHITECTURE.md) for data flows, configuration, verified checks, and remaining work.
+Compose provides PostgreSQL for local development. The API and frontend run separately. The application currently lacks recruiter and candidate authorization, so keep development instances private.
