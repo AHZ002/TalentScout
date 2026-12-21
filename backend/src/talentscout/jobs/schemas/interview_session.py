@@ -3,8 +3,9 @@
 from datetime import datetime
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
+from talentscout.agents.answer_evaluation import MAX_CANDIDATE_ANSWER_LENGTH
 from talentscout.agents.assessment_report import AssessmentReport
 from talentscout.db.models.interview_session import InterviewSessionStatus
 
@@ -12,20 +13,10 @@ from talentscout.db.models.interview_session import InterviewSessionStatus
 class InterviewAnswerSubmit(BaseModel):
     """Validate a candidate's answer submitted to an interview session."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    candidate_answer: str = Field(min_length=1)
-
-    @field_validator("candidate_answer")
-    @classmethod
-    def normalize_candidate_answer(cls, value: str) -> str:
-        """Trim surrounding whitespace and reject blank answers."""
-        normalized = value.strip()
-
-        if not normalized:
-            raise ValueError("Candidate answer must not be blank.")
-
-        return normalized
+    candidate_answer: str = Field(min_length=1, max_length=MAX_CANDIDATE_ANSWER_LENGTH)
+    expected_turn: int = Field(strict=True, ge=0)
 
 
 class InterviewSessionResponse(BaseModel):
@@ -53,3 +44,15 @@ class InterviewSessionSummaryResponse(BaseModel):
     created_at: datetime
     turn_count: int
     assessment_report: AssessmentReport | None = None
+
+
+class InterviewStartResponse(InterviewSessionResponse):
+    """Return the candidate credential only when a recruiter creates a session."""
+
+    candidate_token: str
+
+
+class CandidateAccessResponse(BaseModel):
+    """Return the replacement credential to the recruiter."""
+
+    candidate_token: str

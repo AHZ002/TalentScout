@@ -11,7 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from talentscout.agents.graph import build_interview_graph
 from talentscout.agents.state import InterviewState
 from talentscout.agents.state_serializer import deserialize_interview_state
-from talentscout.db.models.interview_session import InterviewSession
+from talentscout.api.access import (
+    issue_candidate_access,
+    require_interview_access,
+    require_recruiter,
+)
+from talentscout.db.models.interview_session import InterviewSession, InterviewSessionStatus
 from talentscout.db.session import get_session
 from talentscout.documents.retriever import DocumentRetriever
 from talentscout.embeddings.jina import JinaEmbeddingService
@@ -21,9 +26,11 @@ from talentscout.jobs.repositories.interview_session import (
 )
 from talentscout.jobs.repositories.job import JobRepository
 from talentscout.jobs.schemas.interview_session import (
+    CandidateAccessResponse,
     InterviewAnswerSubmit,
     InterviewSessionResponse,
     InterviewSessionSummaryResponse,
+    InterviewStartResponse,
 )
 from talentscout.jobs.services.interview_session import (
     InterviewSessionAlreadyCompletedError,
@@ -38,7 +45,7 @@ router = APIRouter(tags=["interviews"])
 
 
 def get_interview_session_service(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> InterviewSessionService:
     """Build the interview-session service with request-scoped repositories."""
     return InterviewSessionService(
@@ -48,7 +55,7 @@ def get_interview_session_service(
 
 
 async def get_interview_graph(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AsyncIterator[Any]:
     """Build the real interview graph and close its LLM client after the request."""
     llm = GroqLLMService()
@@ -121,14 +128,15 @@ async def invoke_interview_graph(
 
 @router.post(
     "/jobs/{job_id}/interviews",
-    response_model=InterviewSessionResponse,
+    response_model=InterviewStartResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_recruiter)],
 )
 async def start_interview(
     job_id: UUID,
     service: InterviewSessionService = Depends(get_interview_session_service),
-    graph: Any = Depends(get_interview_graph),
-) -> InterviewSessionResponse:
+    graph: Any = Depends(get_interview_graph, scope="function"),
+) -> InterviewStartResponse:
     """Create a session and generate its first interview question."""
     try:
         interview_session = await service.create_session(job_id)
@@ -158,12 +166,17 @@ async def start_interview(
         ) from exc
 
     saved_state = deserialize_interview_state(saved_session.state)
-    return build_session_response(saved_session, saved_state)
+    candidate_token = issue_candidate_access(saved_session)
+    return InterviewStartResponse(
+        **build_session_response(saved_session, saved_state).model_dump(),
+        candidate_token=candidate_token,
+    )
 
 
 @router.get(
     "/jobs/{job_id}/interviews",
     response_model=list[InterviewSessionSummaryResponse],
+    dependencies=[Depends(require_recruiter)],
 )
 async def list_job_interviews(
     job_id: UUID,
@@ -187,6 +200,7 @@ async def list_job_interviews(
 @router.get(
     "/interviews/{session_id}",
     response_model=InterviewSessionResponse,
+    dependencies=[Depends(require_interview_access, scope="function")],
 )
 async def get_interview(
     session_id: UUID,
@@ -206,14 +220,37 @@ async def get_interview(
 
 
 @router.post(
+    "/interviews/{session_id}/candidate-access",
+    response_model=CandidateAccessResponse,
+    dependencies=[Depends(require_recruiter)],
+)
+async def renew_candidate_access(
+    session_id: UUID,
+    service: InterviewSessionService = Depends(get_interview_session_service),
+) -> CandidateAccessResponse:
+    """Replace the link for an existing, unfinished session."""
+    interview = await service.get_session(session_id)
+    if interview is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Interview session not found"
+        )
+    if interview.status == InterviewSessionStatus.COMPLETED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Interview session is already completed"
+        )
+    return CandidateAccessResponse(candidate_token=issue_candidate_access(interview))
+
+
+@router.post(
     "/interviews/{session_id}/answers",
     response_model=InterviewSessionResponse,
+    dependencies=[Depends(require_interview_access, scope="function")],
 )
 async def submit_interview_answer(
     session_id: UUID,
     data: InterviewAnswerSubmit,
     service: InterviewSessionService = Depends(get_interview_session_service),
-    graph: Any = Depends(get_interview_graph),
+    graph: Any = Depends(get_interview_graph, scope="function"),
 ) -> InterviewSessionResponse:
     """Evaluate one candidate answer and return the updated interview state."""
     try:
@@ -229,6 +266,14 @@ async def submit_interview_answer(
             detail="Interview session is already completed",
         ) from exc
 
+    if not state.get("current_question") or data.expected_turn != len(
+        state.get("interview_history", [])
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This question is no longer current. Reload the interview to continue.",
+        )
+
     # Capture the persisted state before modifying the graph input.
     expected_state = deepcopy(interview_session.state)
 
@@ -241,7 +286,7 @@ async def submit_interview_answer(
             result,
             expected_state=expected_state,
         )
-    except InterviewSessionConflictError as exc:
+    except (InterviewSessionConflictError, InterviewSessionAlreadyCompletedError) as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(

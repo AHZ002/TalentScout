@@ -5,14 +5,16 @@
  * and a candidate-facing adaptive interview experience.
  */
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import {
-  api,
+  ApiError,
+  createApi,
   type AssessmentReport,
   type GuidanceDocument,
   type InterviewSession,
   type InterviewSessionSummary,
   type Job,
+  type TalentScoutApi,
 } from "./api";
 import { MarkdownText } from "./MarkdownText";
 import "./App.css";
@@ -153,16 +155,19 @@ function AssessmentReportView({ report }: { report: AssessmentReport }) {
   );
 }
 
-function InterviewView({ sessionId }: { sessionId: string }) {
+function InterviewView({ sessionId, api }: { sessionId: string; api: TalentScoutApi }) {
   const [session, setSession] = useState<InterviewSession | null>(null);
   const [answer, setAnswer] = useState("");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
-  const refresh = useCallback(async () => {
+  async function refresh() {
     try {
       const result = await api.getInterview(sessionId);
+      if (result.turn_count !== session?.turn_count || result.interview_complete) {
+        setAnswer("");
+      }
       setSession(result);
       setError("");
     } catch (cause) {
@@ -170,7 +175,7 @@ function InterviewView({ sessionId }: { sessionId: string }) {
     } finally {
       setLoading(false);
     }
-  }, [sessionId]);
+  }
 
 useEffect(() => {
   let cancelled = false;
@@ -197,16 +202,16 @@ useEffect(() => {
   return () => {
     cancelled = true;
   };
-}, [sessionId]);
+}, [api, sessionId]);
 
   async function submitAnswer(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!answer.trim() || submitting) return;
+    if (!session?.current_question || !answer.trim() || submitting) return;
 
     setSubmitting(true);
     setError("");
     try {
-      const updated = await api.submitAnswer(sessionId, answer.trim());
+      const updated = await api.submitAnswer(sessionId, answer.trim(), session.turn_count);
       setSession(updated);
       setAnswer("");
     } catch (cause) {
@@ -238,7 +243,7 @@ useEffect(() => {
         {session && !loading ? (
           <>
             <div className="progress-row">
-              <span>Question {Math.max(session.turn_count, 1)}</span>
+              <span>{session.interview_complete ? `${session.turn_count} answered` : `Question ${session.turn_count + 1}`}</span>
               <span className="status-pill">
                 {session.interview_complete ? "Completed" : "In progress"}
               </span>
@@ -282,6 +287,7 @@ useEffect(() => {
                     rows={7}
                     required
                     minLength={1}
+                    maxLength={10000}
                     disabled={submitting || !session.current_question}
                   />
                   <div className="form-footer">
@@ -306,12 +312,13 @@ useEffect(() => {
   );
 }
 
-function RecruiterDashboard() {
+function RecruiterDashboard({ api, onSignOut }: { api: TalentScoutApi; onSignOut: () => void }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selectedJobId, setSelectedJobId] = useState("");
   const [documents, setDocuments] = useState<GuidanceDocument[]>([]);
   const [interviews, setInterviews] = useState<InterviewSessionSummary[]>([]);
   const [interviewsLoading, setInterviewsLoading] = useState(false);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [file, setFile] = useState<File | null>(null);
@@ -319,6 +326,7 @@ function RecruiterDashboard() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [invite, setInvite] = useState<{ jobId: string; url: string } | null>(null);
 
   const selectedJob = jobs.find((job) => job.id === selectedJobId);
 
@@ -335,7 +343,7 @@ const loadJobs = useCallback(async () => {
   } finally {
     setLoading(false);
   }
-}, []);
+}, [api]);
 
   useEffect(() => {
     let cancelled = false;
@@ -365,7 +373,7 @@ const loadJobs = useCallback(async () => {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [api]);
 
   useEffect(() => {
     let cancelled = false;
@@ -389,7 +397,7 @@ const loadJobs = useCallback(async () => {
     return () => {
       cancelled = true;
     };
-  }, [selectedJobId]);
+  }, [api, selectedJobId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -426,7 +434,7 @@ const loadJobs = useCallback(async () => {
     return () => {
       cancelled = true;
     };
-  }, [selectedJobId]);
+  }, [api, historyRevision, selectedJobId]);
 
   async function createJob(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -475,13 +483,17 @@ const loadJobs = useCallback(async () => {
     }
   }
 
-  async function launchInterview() {
+  async function prepareCandidateLink(sessionId?: string) {
     if (!selectedJobId) return;
     setBusy(true);
     setError("");
     try {
-      const session = await api.startInterview(selectedJobId);
-      window.location.hash = `/interviews/${session.id}`;
+      const session = sessionId
+        ? { id: sessionId, ...await api.renewCandidateAccess(sessionId) }
+        : await api.startInterview(selectedJobId);
+      const path = `#/interviews/${session.id}?access=${encodeURIComponent(session.candidate_token)}`;
+      setInvite({ jobId: selectedJobId, url: new URL(path, window.location.href).href });
+      if (!sessionId) setHistoryRevision((revision) => revision + 1);
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -494,9 +506,8 @@ const loadJobs = useCallback(async () => {
       <header className="topbar">
         <a className="brand" href="#/">TalentScout</a>
         <span className="muted">Adaptive technical screening</span>
-        <button className="button secondary small" onClick={() => void loadJobs()}>
-          Refresh
-        </button>
+        <button className="button secondary small" onClick={() => void loadJobs()}>Refresh</button>
+        <button className="button secondary small" onClick={onSignOut}>Sign out</button>
       </header>
 
       <section className="hero">
@@ -552,6 +563,7 @@ const loadJobs = useCallback(async () => {
                 onClick={() => {
                   setSelectedJobId(job.id);
                   setNotice("");
+                  setInvite(null);
                 }}
               >
                 <span className="job-icon">TS</span>
@@ -583,6 +595,7 @@ const loadJobs = useCallback(async () => {
                 onChange={(event) => setDescription(event.target.value)}
                 placeholder="Responsibilities, skills, and experience required…"
                 rows={4}
+                maxLength={20000}
                 required
               />
               <button className="button primary" disabled={busy}>
@@ -718,6 +731,15 @@ const loadJobs = useCallback(async () => {
                             This interview is still in progress.
                           </p>
                         )}
+                        {interview.status === "in_progress" && (
+                          <button
+                            className="button secondary small"
+                            disabled={busy}
+                            onClick={() => void prepareCandidateLink(interview.id)}
+                          >
+                            Replace candidate link
+                          </button>
+                        )}
                       </article>
                     ))}
                   </div>
@@ -728,17 +750,24 @@ const loadJobs = useCallback(async () => {
                 <div>
                   <h3>Ready to screen a candidate?</h3>
                   <p className="muted">
-                    Start an interview and open the candidate interview view.
+                    Start an interview and share the access link with the candidate.
                   </p>
                 </div>
                 <button
                   className="button primary"
-                  onClick={() => void launchInterview()}
+                  onClick={() => void prepareCandidateLink()}
                   disabled={busy || selectedJob.status === "closed"}
                 >
                   {busy ? "Starting…" : "Start interview"}
                 </button>
               </div>
+              {invite?.jobId === selectedJobId && (
+                <div className="stack-form candidate-invite">
+                  <label htmlFor="candidate-link">Candidate link (valid for 24 hours)</label>
+                  <input id="candidate-link" value={invite.url} readOnly onFocus={(event) => event.target.select()} />
+                  <a className="button secondary" href={invite.url}>Open candidate interview</a>
+                </div>
+              )}
               {selectedJob.status === "closed" ? (
                 <p className="muted">Closed roles cannot be launched from this screen.</p>
               ) : null}
@@ -758,8 +787,101 @@ const loadJobs = useCallback(async () => {
   );
 }
 
+const sampleReport: AssessmentReport = {
+  overall_summary: "The candidate explained how to size a connection pool and protect the database under load.",
+  competency_assessments: [{
+    name: "PostgreSQL connection pooling",
+    performance: "strong",
+    evidence: ["They divided the connection budget across API instances and chose a timeout for queued requests."],
+    gaps: [],
+  }],
+  strengths: ["Connected pool sizing to the available database connections."],
+  gaps: [],
+  follow_up_areas: [],
+  confidence: 0.85,
+};
+
+function PublicWalkthrough() {
+  const [step, setStep] = useState(0);
+
+  return (
+    <main className="candidate-shell">
+      <header className="topbar">
+        <a className="brand" href="#/">TalentScout</a>
+        <a className="button secondary small" href="#/recruiter">Recruiter access</a>
+      </header>
+      <section className="panel interview-panel walkthrough">
+        <h1 className="question-heading">See an adaptive interview</h1>
+        <p className="muted">Sample walkthrough with fictional data and prewritten answers.</p>
+        <p><strong>Role:</strong> Backend Engineer</p>
+        <p><strong>Company guidance:</strong> Assess PostgreSQL connection pooling under load.</p>
+        <div className="question-card">
+          <strong>First question</strong>
+          <p>How would you manage PostgreSQL connections across several API instances?</p>
+        </div>
+        {step >= 1 && <>
+          <p><strong>Sample answer:</strong> I would put a connection pool in front of the database.</p>
+          <div className="question-card">
+            <strong>Follow-up on the missing detail</strong>
+            <p>How would you size each pool, and what happens when all connections are busy?</p>
+          </div>
+        </>}
+        {step === 2 && <>
+          <p><strong>Sample answer:</strong> I would divide the connection budget across API instances and time out queued requests.</p>
+          <AssessmentReportView report={sampleReport} />
+        </>}
+        <button className="button primary" onClick={() => setStep((step + 1) % 3)}>
+          {step === 0 ? "Show the follow-up" : step === 1 ? "View sample assessment" : "Restart walkthrough"}
+        </button>
+      </section>
+    </main>
+  );
+}
+
+function RecruiterSignIn({ onSignIn }: { onSignIn: (token: string) => void }) {
+  const [token, setToken] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const credential = token.trim();
+    setBusy(true);
+    setError("");
+    try {
+      await createApi(credential).listJobs();
+      onSignIn(credential);
+    } catch (cause) {
+      setError(cause instanceof ApiError && cause.status === 401 ? "Invalid recruiter access token." : errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="candidate-shell">
+      <header className="topbar"><a className="brand" href="#/">TalentScout</a></header>
+      <section className="panel interview-panel">
+        <h1 className="question-heading">Recruiter access</h1>
+        <form className="stack-form" onSubmit={signIn}>
+          <label htmlFor="recruiter-token">Recruiter access token</label>
+          <input id="recruiter-token" type="password" value={token} onChange={(event) => setToken(event.target.value)} required />
+          {error && <p className="alert error" role="alert">{error}</p>}
+          <button className="button primary" disabled={busy || !token.trim()}>{busy ? "Signing in…" : "Sign in"}</button>
+        </form>
+      </section>
+    </main>
+  );
+}
+
 function App() {
   const [hash, setHash] = useState(window.location.hash);
+  const [recruiterToken, setRecruiterToken] = useState("");
+  const [path, query] = hash.split("?", 2);
+  const match = path.match(/^#\/interviews\/([0-9a-f-]+)$/i);
+  const candidateToken = new URLSearchParams(query).get("access") ?? "";
+  const accessToken = match ? candidateToken : recruiterToken;
+  const api = useMemo(() => createApi(accessToken), [accessToken]);
 
   useEffect(() => {
     const onHashChange = () => setHash(window.location.hash);
@@ -767,9 +889,26 @@ function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
-  const match = hash.match(/^#\/interviews\/([0-9a-f-]+)$/i);
+  if (match) {
+    return candidateToken ? (
+      <InterviewView key={hash} sessionId={match[1]} api={api} />
+    ) : (
+      <main className="candidate-shell">
+        <section className="panel interview-panel">
+          <h1 className="question-heading">Candidate link required</h1>
+          <p>Open the complete link provided by your recruiter.</p>
+          <a href="#/">Back to the walkthrough</a>
+        </section>
+      </main>
+    );
+  }
 
-  return match ? <InterviewView sessionId={match[1]} /> : <RecruiterDashboard />;
+  if (path === "#/recruiter") {
+    return recruiterToken ? <RecruiterDashboard api={api} onSignOut={() => setRecruiterToken("")} />
+      : <RecruiterSignIn onSignIn={setRecruiterToken} />;
+  }
+
+  return <PublicWalkthrough />;
 }
 
 export default App;

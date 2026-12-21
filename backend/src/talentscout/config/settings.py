@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Environment = Literal["development", "testing", "production"]
@@ -14,6 +14,7 @@ class Settings(BaseSettings):
         env_prefix="TALENTSCOUT_",
         case_sensitive=False,
         extra="forbid",
+        hide_input_in_errors=True,
     )
 
     app_name: str = Field(
@@ -26,6 +27,7 @@ class Settings(BaseSettings):
     )
     environment: Environment = "development"
     debug: bool = False
+    recruiter_token: SecretStr | None = Field(default=None, min_length=32)
     database_url: str = Field(
         default="postgresql+psycopg://talentscout:talentscout@localhost:5432/talentscout",
         min_length=1,

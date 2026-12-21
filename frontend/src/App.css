@@ -527,6 +527,20 @@ textarea {
   letter-spacing: -0.04em;
 }
 
+.walkthrough {
+  display: grid;
+  gap: 16px;
+  text-align: left;
+}
+
+.walkthrough > .button {
+  justify-self: start;
+}
+
+.candidate-invite {
+  margin-top: 16px;
+}
+
 .question-card {
   padding: 22px;
   border: 1px solid var(--border);

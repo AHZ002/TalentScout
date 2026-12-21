@@ -60,6 +60,10 @@ export interface InterviewSession {
   assessment_report: AssessmentReport | null;
 }
 
+export interface InterviewStart extends InterviewSession {
+  candidate_token: string;
+}
+
 export interface InterviewSessionSummary {
   id: string;
   job_id: string;
@@ -104,11 +108,13 @@ export class ApiError extends Error {
 // HTTP request handler
 // -----------------------------------------------------------------------------
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(token: string, path: string, init?: RequestInit): Promise<T> {
   let response: Response;
+  const headers = new Headers(init?.headers);
+  headers.set("Authorization", `Bearer ${token}`);
 
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, init);
+    response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
   } catch {
     throw new ApiError(
       `Cannot reach TalentScout API at ${API_BASE_URL}. Check that the backend is running.`,
@@ -164,48 +170,51 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 // API methods
 // -----------------------------------------------------------------------------
 
-export const api = {
-  health: () => request<{ status: string }>("/health"),
+export function createApi(token: string) {
+  function send<T>(path: string, init?: RequestInit) {
+    return request<T>(token, path, init);
+  }
 
-  listJobs: () => request<Job[]>("/jobs"),
+  return {
+    listJobs: () => send<Job[]>("/jobs"),
 
-  createJob: (payload: { title: string; description: string }) =>
-    request<Job>("/jobs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    }),
+    createJob: (payload: { title: string; description: string }) =>
+      send<Job>("/jobs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
 
-  listGuidanceDocuments: (jobId: string) =>
-    request<GuidanceDocument[]>(
-      `/jobs/${jobId}/additional-interview-guidance`,
-    ),
+    listGuidanceDocuments: (jobId: string) =>
+      send<GuidanceDocument[]>(`/jobs/${jobId}/additional-interview-guidance`),
 
-  listJobInterviews: (jobId: string) =>
-    request<InterviewSessionSummary[]>(`/jobs/${jobId}/interviews`),
+    listJobInterviews: (jobId: string) =>
+      send<InterviewSessionSummary[]>(`/jobs/${jobId}/interviews`),
 
-  uploadGuidanceDocument: (jobId: string, file: File) => {
-    const body = new FormData();
-    body.append("file", file);
+    uploadGuidanceDocument: (jobId: string, file: File) => {
+      const body = new FormData();
+      body.append("file", file);
 
-    return request<GuidanceDocument>(
-      `/jobs/${jobId}/additional-interview-guidance`,
-      { method: "POST", body },
-    );
-  },
+      return send<GuidanceDocument>(`/jobs/${jobId}/additional-interview-guidance`, {
+        method: "POST", body,
+      });
+    },
 
-  startInterview: (jobId: string) =>
-    request<InterviewSession>(`/jobs/${jobId}/interviews`, {
-      method: "POST",
-    }),
+    startInterview: (jobId: string) =>
+      send<InterviewStart>(`/jobs/${jobId}/interviews`, { method: "POST" }),
 
-  getInterview: (sessionId: string) =>
-    request<InterviewSession>(`/interviews/${sessionId}`),
+    renewCandidateAccess: (sessionId: string) =>
+      send<{ candidate_token: string }>(`/interviews/${sessionId}/candidate-access`, { method: "POST" }),
 
-  submitAnswer: (sessionId: string, candidateAnswer: string) =>
-    request<InterviewSession>(`/interviews/${sessionId}/answers`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ candidate_answer: candidateAnswer }),
-    }),
-};
+    getInterview: (sessionId: string) => send<InterviewSession>(`/interviews/${sessionId}`),
+
+    submitAnswer: (sessionId: string, candidateAnswer: string, expectedTurn: number) =>
+      send<InterviewSession>(`/interviews/${sessionId}/answers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ candidate_answer: candidateAnswer, expected_turn: expectedTurn }),
+      }),
+  };
+}
+
+export type TalentScoutApi = ReturnType<typeof createApi>;

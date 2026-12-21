@@ -3,17 +3,18 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from talentscout.api.access import require_recruiter
 from talentscout.db.models.job import Job
 from talentscout.db.session import get_session
 from talentscout.jobs.repositories.job import JobRepository
 from talentscout.jobs.schemas.job import JobCreate, JobResponse
 from talentscout.jobs.services.job import JobService
 
-router = APIRouter(prefix="/jobs", tags=["jobs"])
+router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(require_recruiter)])
 
 
 def get_job_service(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> JobService:
     """Build the Job service using the current database session."""
     repository = JobRepository(session)

@@ -12,7 +12,7 @@ from talentscout.db.session import SessionFactory
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_create_and_get_job_document() -> None:
+async def test_create_and_get_job_document(recruiter_headers: dict[str, str]) -> None:
     """Verify that a document can be uploaded and retrieved for a job."""
     job_payload = {
         "title": "Machine Learning Engineer",
@@ -28,6 +28,7 @@ async def test_create_and_get_job_document() -> None:
         async with AsyncClient(
             transport=transport,
             base_url="http://test",
+            headers=recruiter_headers,
         ) as client:
             job_response = await client.post("/jobs", json=job_payload)
 

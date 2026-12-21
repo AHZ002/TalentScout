@@ -30,7 +30,7 @@ SessionFactory = async_sessionmaker(
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:
-    """Provide one database session for a request or operation."""
+    """Provide one session and commit in the function-scoped route dependency."""
     async with SessionFactory() as session:
         try:
             yield session

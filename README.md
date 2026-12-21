@@ -2,6 +2,8 @@
 
 TalentScout is an AI-powered technical screening platform. It turns a job description into a set of competencies, asks adaptive interview questions, and produces an assessment grounded in the candidate’s answers.
 
+The public homepage shows a walkthrough with fictional data. Live interviews are part of the private recruiter workspace.
+
 ## How it works
 
 1. A recruiter creates a role with a title and a job description. They can upload TXT or PDF guidance to highlight skills, scenarios, or topics to assess.
@@ -24,7 +26,7 @@ py -3.12 -m venv .venv
 if (!(Test-Path -LiteralPath .env)) { Copy-Item .env.example .env }
 ```
 
-Set `TALENTSCOUT_GROQ_API_KEY` and `TALENTSCOUT_JINA_API_KEY` in the root `.env`. The current backend requires a Jina key to start interviews even when the role has no guidance. Keep provider credentials in the backend environment.
+Set `TALENTSCOUT_GROQ_API_KEY` and `TALENTSCOUT_JINA_API_KEY` in the root `.env`. The current backend requires a Jina key to start interviews even when the role has no guidance. To enable the recruiter workspace, set `TALENTSCOUT_RECRUITER_TOKEN` to a private, randomly generated value of at least 32 characters. Keep all three values in the backend environment.
 
 ### 2. Start PostgreSQL and the API
 
@@ -57,6 +59,8 @@ npm run dev
 
 Open the URL Vite prints, typically `http://localhost:5173`. The frontend uses `http://127.0.0.1:8000` by default. If you use a different API URL, set `VITE_API_BASE_URL` in the frontend environment and include the browser’s origin in `TALENTSCOUT_CORS_ORIGINS`.
 
+Use **Recruiter access** to sign in with the recruiter token. Starting a live interview produces a private candidate link valid for 24 hours. For an unfinished interview, use **Replace candidate link** in interview history to renew access and invalidate the previous link.
+
 ## Checks
 
 From the root, run the backend unit tests, lint, and source type checks.
@@ -71,4 +75,4 @@ From `frontend/`, run `npm run lint` and `npm run build`. For integration tests,
 
 ## Deployment status
 
-Compose provides PostgreSQL for local development. The API and frontend run separately. The application currently lacks recruiter and candidate authorization, so keep development instances private.
+Compose provides PostgreSQL for local development. The API and frontend run separately. Apply Alembic migrations to the intended database and configure the recruiter token on the API host before releasing the matching backend and frontend builds. Previously shared interview URLs require a new candidate link from the recruiter workspace. The recruiter credential grants access to the entire workspace and is intended for a single operator.

@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from talentscout.agents.answer_evaluation import EvaluationLevel
 from talentscout.agents.interview_types import InterviewTurn
-from talentscout.agents.role_competency import RoleCompetencyAnalysis
+from talentscout.agents.role_competency import MAX_JOB_DESCRIPTION_LENGTH, RoleCompetencyAnalysis
 from talentscout.llm.service import LLMService
 
 
@@ -27,7 +27,7 @@ class AssessmentReportRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    job_description: str = Field(min_length=1, max_length=20_000)
+    job_description: str = Field(min_length=1, max_length=MAX_JOB_DESCRIPTION_LENGTH)
     role_competency_analysis: RoleCompetencyAnalysis
     interview_history: list[InterviewTurn] = Field(min_length=1, max_length=50)
     completion_reason: Literal["evidence_sufficient", "max_turns_reached"] = (

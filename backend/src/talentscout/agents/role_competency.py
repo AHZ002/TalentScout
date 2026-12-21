@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from talentscout.llm.service import LLMService
 
+MAX_JOB_DESCRIPTION_LENGTH = 20_000
+
 
 class RequirementSource(StrEnum):
     """Identify which company input supports a requirement."""
@@ -52,7 +54,7 @@ class RoleCompetencyRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    job_description: str = Field(min_length=1, max_length=20_000)
+    job_description: str = Field(min_length=1, max_length=MAX_JOB_DESCRIPTION_LENGTH)
     additional_guidance: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator("job_description")

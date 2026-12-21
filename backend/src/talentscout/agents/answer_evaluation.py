@@ -10,6 +10,8 @@ from talentscout.agents.question_constraints import (
 from talentscout.agents.role_competency import RoleCompetencyAnalysis
 from talentscout.llm.service import LLMService
 
+MAX_CANDIDATE_ANSWER_LENGTH = 10_000
+
 
 class EvaluationLevel(StrEnum):
     """Describe the quality demonstrated in one evaluation dimension."""
@@ -37,7 +39,7 @@ class AnswerEvaluationRequest(BaseModel):
         max_length=MAX_INTERVIEW_QUESTION_LENGTH,
     )
     target_competency: str | None = Field(default=None, max_length=120)
-    candidate_answer: str = Field(min_length=1, max_length=10_000)
+    candidate_answer: str = Field(min_length=1, max_length=MAX_CANDIDATE_ANSWER_LENGTH)
     role_competency_analysis: RoleCompetencyAnalysis
 
     # Progress from previous completed interview turns.

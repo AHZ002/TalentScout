@@ -41,6 +41,10 @@ class InterviewSession(Base):
         JSONB,
         nullable=False,
     )
+    candidate_token_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    candidate_token_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

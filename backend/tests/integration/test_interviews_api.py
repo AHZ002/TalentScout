@@ -1,15 +1,22 @@
 """Integration tests for interview-session HTTP endpoints and persistence."""
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete
 
-from talentscout.agents.assessment_report import AssessmentReport
+from talentscout.agents.answer_evaluation import (
+    AnswerEvaluation,
+    EvaluationLevel,
+    InterviewDecision,
+)
+from talentscout.agents.assessment_report import AssessmentReport, CompetencyAssessment
 from talentscout.agents.state import InterviewState
 from talentscout.api.main import app
+from talentscout.db.models.interview_session import InterviewSession
 from talentscout.db.models.job import Job
 from talentscout.db.session import SessionFactory
 from talentscout.jobs.api.interviews import get_interview_graph
@@ -26,6 +33,28 @@ class FakeInterviewGraph:
         """Record the input and return a predictable interview result."""
         self.calls.append({**state})
         result: InterviewState = {**state}
+        answer = state.get("candidate_answer")
+        question = state.get("current_question")
+        if answer and question:
+            result["interview_history"] = [
+                *state.get("interview_history", []),
+                {
+                    "question": question,
+                    "candidate_answer": answer,
+                    "evaluation": AnswerEvaluation(
+                        correctness=EvaluationLevel.STRONG,
+                        depth=EvaluationLevel.STRONG,
+                        reasoning=EvaluationLevel.STRONG,
+                        demonstrated_competencies=["Python"],
+                        strengths=[], gaps=[], evidence=[answer],
+                        assessed_competencies=["Python"],
+                        sufficiently_assessed_competencies=["Python"],
+                        next_action=InterviewDecision.CONTINUE,
+                        decision_reason="Continue the test interview.",
+                        confidence=0.9,
+                    ),
+                },
+            ]
 
         if state.get("candidate_answer") and self.complete_on_answer:
             result["current_question"] = None
@@ -34,12 +63,10 @@ class FakeInterviewGraph:
             result["assessment_report"] = AssessmentReport(
                 overall_summary=("The candidate demonstrated strong Python fundamentals."),
                 competency_assessments=[
-                    {
-                        "name": "Python",
-                        "performance": "strong",
-                        "evidence": ["Explained Python data structures accurately."],
-                        "gaps": [],
-                    }
+                    CompetencyAssessment(
+                        name="Python", performance=EvaluationLevel.STRONG,
+                        evidence=["Explained Python data structures accurately."], gaps=[],
+                    )
                 ],
                 strengths=["Clear technical reasoning"],
                 gaps=[],
@@ -86,7 +113,7 @@ class ConcurrentFakeInterviewGraph(FakeInterviewGraph):
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_start_get_and_submit_interview() -> None:
+async def test_start_get_and_submit_interview(recruiter_headers: dict[str, str]) -> None:
     """Verify interview creation, retrieval, answer submission, and persistence."""
     fake_graph = FakeInterviewGraph()
 
@@ -103,6 +130,7 @@ async def test_start_get_and_submit_interview() -> None:
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="http://test",
+            headers=recruiter_headers,
         ) as client:
             job_response = await client.post(
                 "/jobs",
@@ -126,14 +154,16 @@ async def test_start_get_and_submit_interview() -> None:
             assert started["interview_complete"] is False
             assert started["turn_count"] == 0
 
-            get_response = await client.get(f"/interviews/{session_id}")
+            candidate = {"Authorization": f"Bearer {started['candidate_token']}"}
+            get_response = await client.get(f"/interviews/{session_id}", headers=candidate)
             assert get_response.status_code == 200
             assert get_response.json()["current_question"] == "What is Python?"
 
             answer = "Python is a high-level programming language."
             submit_response = await client.post(
                 f"/interviews/{session_id}/answers",
-                json={"candidate_answer": answer},
+                json={"candidate_answer": answer, "expected_turn": 0},
+                headers=candidate,
             )
             assert submit_response.status_code == 200
 
@@ -141,6 +171,16 @@ async def test_start_get_and_submit_interview() -> None:
             assert submitted["current_question"] == "How would you test a FastAPI endpoint?"
             assert submitted["status"] == "in_progress"
             assert submitted["interview_complete"] is False
+            assert submitted["turn_count"] == 1
+            assert "candidate_token" not in submitted
+            calls = len(fake_graph.calls)
+            stale = await client.post(
+                f"/interviews/{session_id}/answers",
+                json={"candidate_answer": answer, "expected_turn": 0},
+                headers=candidate,
+            )
+            assert stale.status_code == 409
+            assert len(fake_graph.calls) == calls
 
             # Confirm the answer reached the graph and was consumed.
             assert fake_graph.calls[-1]["candidate_answer"] == answer
@@ -152,6 +192,28 @@ async def test_start_get_and_submit_interview() -> None:
                 persisted_response.json()["current_question"]
                 == "How would you test a FastAPI endpoint?"
             )
+            second = await client.post(f"/jobs/{job_id}/interviews")
+            assert second.status_code == 201
+            other_path = f"/interviews/{second.json()['id']}"
+            assert (await client.get(other_path, headers=candidate)).status_code == 401
+            history = await client.get(f"/jobs/{job_id}/interviews", headers=candidate)
+            assert history.status_code == 401
+            session_path = f"/interviews/{session_id}"
+            renew_path = f"{session_path}/candidate-access"
+            assert (await client.post(renew_path, headers=candidate)).status_code == 401
+
+            renewed = await client.post(renew_path)
+            assert renewed.status_code == 200
+            assert (await client.get(session_path, headers=candidate)).status_code == 401
+            new_token = {"Authorization": f"Bearer {renewed.json()['candidate_token']}"}
+            assert (await client.get(session_path, headers=new_token)).status_code == 200
+            async with SessionFactory() as db:
+                stored = await db.get(InterviewSession, session_id)
+                assert stored is not None
+                assert stored.candidate_token_digest != renewed.json()["candidate_token"]
+                stored.candidate_token_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+                await db.commit()
+            assert (await client.get(session_path, headers=new_token)).status_code == 401
     finally:
         if previous_override is None:
             app.dependency_overrides.pop(get_interview_graph, None)
@@ -166,7 +228,9 @@ async def test_start_get_and_submit_interview() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_interview_endpoints_handle_missing_resources() -> None:
+async def test_interview_endpoints_handle_missing_resources(
+    recruiter_headers: dict[str, str],
+) -> None:
     """Verify missing jobs and sessions return HTTP 404 responses."""
     fake_graph = FakeInterviewGraph()
 
@@ -181,6 +245,7 @@ async def test_interview_endpoints_handle_missing_resources() -> None:
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="http://test",
+            headers=recruiter_headers,
         ) as client:
             missing_job_response = await client.post(f"/jobs/{uuid4()}/interviews")
             assert missing_job_response.status_code == 404
@@ -192,13 +257,13 @@ async def test_interview_endpoints_handle_missing_resources() -> None:
 
             submit_response = await client.post(
                 f"/interviews/{missing_session_id}/answers",
-                json={"candidate_answer": "A valid answer."},
+                json={"candidate_answer": "A valid answer.", "expected_turn": 0},
             )
             assert submit_response.status_code == 404
 
             invalid_answer_response = await client.post(
                 f"/interviews/{missing_session_id}/answers",
-                json={"candidate_answer": "   "},
+                json={"candidate_answer": "   ", "expected_turn": 0},
             )
             assert invalid_answer_response.status_code == 422
     finally:
@@ -210,7 +275,9 @@ async def test_interview_endpoints_handle_missing_resources() -> None:
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_completed_interview_persists_report_and_rejects_new_answers() -> None:
+async def test_completed_interview_persists_report_and_rejects_new_answers(
+    recruiter_headers: dict[str, str],
+) -> None:
     """Verify completion, report persistence, and rejection of further answers."""
     fake_graph = FakeInterviewGraph(complete_on_answer=True)
 
@@ -227,6 +294,7 @@ async def test_completed_interview_persists_report_and_rejects_new_answers() -> 
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="http://test",
+            headers=recruiter_headers,
         ) as client:
             job_response = await client.post(
                 "/jobs",
@@ -245,7 +313,7 @@ async def test_completed_interview_persists_report_and_rejects_new_answers() -> 
             answer = "I would test endpoints using pytest and an HTTP client."
             completion_response = await client.post(
                 f"/interviews/{session_id}/answers",
-                json={"candidate_answer": answer},
+                json={"candidate_answer": answer, "expected_turn": 0},
             )
             assert completion_response.status_code == 200
 
@@ -275,7 +343,7 @@ async def test_completed_interview_persists_report_and_rejects_new_answers() -> 
             graph_call_count = len(fake_graph.calls)
             rejected_response = await client.post(
                 f"/interviews/{session_id}/answers",
-                json={"candidate_answer": "Another answer."},
+                json={"candidate_answer": "Another answer.", "expected_turn": 1},
             )
             assert rejected_response.status_code == 409
             assert len(fake_graph.calls) == graph_call_count
@@ -299,7 +367,9 @@ async def test_completed_interview_persists_report_and_rejects_new_answers() -> 
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_concurrent_answers_cannot_overwrite_session_state() -> None:
+async def test_concurrent_answers_cannot_overwrite_session_state(
+    recruiter_headers: dict[str, str],
+) -> None:
     """Only one answer request based on the same snapshot may succeed."""
     fake_graph = ConcurrentFakeInterviewGraph()
 
@@ -316,6 +386,7 @@ async def test_concurrent_answers_cannot_overwrite_session_state() -> None:
         async with AsyncClient(
             transport=ASGITransport(app=app),
             base_url="http://test",
+            headers=recruiter_headers,
         ) as client:
             job_response = await client.post(
                 "/jobs",
@@ -336,11 +407,11 @@ async def test_concurrent_answers_cannot_overwrite_session_state() -> None:
             responses = await asyncio.gather(
                 client.post(
                     f"/interviews/{session_id}/answers",
-                    json={"candidate_answer": "Answer from request A."},
+                    json={"candidate_answer": "Answer from request A.", "expected_turn": 0},
                 ),
                 client.post(
                     f"/interviews/{session_id}/answers",
-                    json={"candidate_answer": "Answer from request B."},
+                    json={"candidate_answer": "Answer from request B.", "expected_turn": 0},
                 ),
             )
 

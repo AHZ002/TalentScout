@@ -3,6 +3,7 @@
 import pytest
 from pydantic import ValidationError
 
+from talentscout.agents.role_competency import MAX_JOB_DESCRIPTION_LENGTH
 from talentscout.api.main import create_app
 from talentscout.jobs.schemas.job import JobCreate
 
@@ -32,3 +33,12 @@ def test_api_exposes_only_the_additional_interview_guidance_route() -> None:
 
     assert "/jobs/{job_id}/additional-interview-guidance" in paths
     assert "/jobs/{job_id}/documents" not in paths
+
+
+def test_job_inputs_are_trimmed_and_match_the_role_analysis_limit() -> None:
+    description = "x" * MAX_JOB_DESCRIPTION_LENGTH
+    job = JobCreate(title="  Engineer  ", description=f" {description} ")
+    assert job.title == "Engineer" and job.description == description
+    for title, jd in [(" ", description), ("Engineer", " "), ("Engineer", description + "x")]:
+        with pytest.raises(ValidationError):
+            JobCreate(title=title, description=jd)

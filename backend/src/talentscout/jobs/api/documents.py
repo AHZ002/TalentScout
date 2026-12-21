@@ -3,6 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from talentscout.api.access import require_recruiter
 from talentscout.config.settings import get_settings
 from talentscout.db.models.document import Document
 from talentscout.db.session import get_session
@@ -18,11 +19,12 @@ from talentscout.storage.factory import build_storage_service
 router = APIRouter(
     prefix="/jobs/{job_id}/additional-interview-guidance",
     tags=["additional-interview-guidance"],
+    dependencies=[Depends(require_recruiter)],
 )
 
 
 def get_document_service(
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> DocumentService:
     """Build the guidance service with database and file storage access."""
     repository = DocumentRepository(session)
