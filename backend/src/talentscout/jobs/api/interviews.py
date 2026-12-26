@@ -9,6 +9,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from talentscout.agents.assessment_report import ReportValidationError
 from talentscout.agents.graph import build_interview_graph
 from talentscout.agents.state import InterviewState
 from talentscout.agents.state_serializer import deserialize_interview_state
@@ -42,7 +43,7 @@ from talentscout.jobs.services.interview_session import (
     InterviewSessionService,
     JobNotFoundError,
 )
-from talentscout.llm.groq import GroqLLMService, GroqServiceError
+from talentscout.llm.groq import GroqLLMService, GroqServiceError, StructuredOutputError
 
 router = APIRouter(tags=["interviews"])
 
@@ -80,7 +81,7 @@ async def get_interview_graph(
             repository=chunk_repository,
             embedding_service=embedding_service,
         )
-        graph = build_interview_graph(retriever=retriever, llm=llm)
+        graph = build_interview_graph(retriever=retriever, llm=llm, defer_report=True)
 
         yield graph
     finally:
@@ -98,6 +99,7 @@ def build_session_response(
         status=interview_session.status,
         current_question=state.get("current_question"),
         interview_complete=state.get("interview_complete", False),
+        report_pending=state.get("report_pending", False),
         turn_count=len(state.get("interview_history", [])),
         assessment_report=state.get("assessment_report"),
     )
@@ -114,6 +116,7 @@ def build_session_summary_response(
         job_id=interview_session.job_id,
         status=interview_session.status,
         created_at=interview_session.created_at,
+        report_pending=state.get("report_pending", False),
         turn_count=len(state.get("interview_history", [])),
         assessment_report=state.get("assessment_report"),
     )
@@ -334,4 +337,54 @@ async def submit_interview_answer(
             ),
         ) from exc
 
+    if result.get("report_pending"):
+        # The answer must survive report validation failures and provider timeouts.
+        await session.commit()
+        return await finish_report(saved_session, result, service, graph)
     return build_session_response(saved_session, result)
+
+
+async def finish_report(
+    interview: InterviewSession,
+    state: InterviewState,
+    service: InterviewSessionService,
+    graph: Any,
+) -> InterviewSessionResponse:
+    """Run only the report node against the already committed final turn."""
+    if not await service.session_repository.lock_for_report(interview):
+        raise HTTPException(409, "The report is being updated. Reload the interview shortly.")
+    pending = build_session_response(interview, state)
+    try:
+        result = await graph.ainvoke(state)
+    except (ReportValidationError, StructuredOutputError):
+        pending.report_error = "The generated assessment did not pass validation."
+        return pending
+    except GroqServiceError as exc:
+        pending.report_error = exc.public_message
+        pending.report_retryable = exc.retryable
+        return pending
+
+    saved = await service.save_state(interview.id, result, expected_state=interview.state)
+    return build_session_response(saved, result)
+
+
+@router.post("/interviews/{session_id}/report", response_model=InterviewSessionResponse)
+async def retry_assessment_report(
+    session_id: UUID,
+    workspace_id: UUID | None = Depends(require_interview_access),
+    session: AsyncSession = Depends(get_session, scope="function"),
+    service: InterviewSessionService = Depends(get_interview_session_service),
+    graph: Any = Depends(get_interview_graph, scope="function"),
+) -> InterviewSessionResponse:
+    """Retry a pending assessment without resubmitting or evaluating an answer."""
+    interview = await service.get_session(session_id)
+    if interview is None:
+        raise HTTPException(404, "Interview session not found")
+    state = deserialize_interview_state(interview.state)
+    if state.get("interview_complete"):
+        return build_session_response(interview, state)
+    if not state.get("report_pending"):
+        raise HTTPException(409, "Finish the interview before requesting a report.")
+    if workspace_id is not None:
+        await lock_guest(session, workspace_id, provider=True)
+    return await finish_report(interview, state, service, graph)

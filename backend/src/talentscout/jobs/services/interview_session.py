@@ -214,6 +214,13 @@ class InterviewSessionService:
         interview_complete = state.get("interview_complete", False)
         has_report = "assessment_report" in state
 
+        if state.get("report_pending") and (
+            interview_complete or has_report or state.get("current_question")
+            or state.get("candidate_answer") or not state.get("completion_reason")
+            or not state.get("interview_history") or not state.get("role_competency_analysis")
+        ):
+            raise InvalidInterviewStateError("Invalid pending assessment state.")
+
         if interview_complete != has_report:
             raise InvalidInterviewStateError(
                 "Interview completion and assessment-report state are inconsistent."

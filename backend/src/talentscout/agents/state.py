@@ -41,7 +41,10 @@ class InterviewState(TypedDict, total=False):
     # Explains why the interview reached its terminal state.
     completion_reason: Literal["evidence_sufficient", "max_turns_reached"] | None
 
-    # Indicates that the caller has submitted the final interview answer.
+    # The final answer has been evaluated, but a validated report is still needed.
+    report_pending: bool
+
+    # Completed sessions have a validated report.
     interview_complete: bool
 
     # Final assessment produced after the interview is completed.

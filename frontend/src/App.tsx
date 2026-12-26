@@ -207,14 +207,16 @@ useEffect(() => {
   };
 }, [api, sessionId]);
 
-  async function submitAnswer(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!session?.current_question || !answer.trim() || submitting) return;
+  async function submitTurn() {
+    if (!session || submitting) return;
+    if (!session.report_pending && (!session.current_question || !answer.trim())) return;
 
     setSubmitting(true);
     setError("");
     try {
-      const updated = await api.submitAnswer(sessionId, answer.trim(), session.turn_count);
+      const updated = session.report_pending
+        ? await api.retryReport(sessionId)
+        : await api.submitAnswer(sessionId, answer.trim(), session.turn_count);
       setSession(updated);
       setAnswer("");
       if (updated.interview_complete && "BroadcastChannel" in window) {
@@ -223,7 +225,9 @@ useEffect(() => {
         channel.close();
       }
     } catch (cause) {
-      setError(errorMessage(cause));
+      setError(cause instanceof ApiError && cause.code === "api_unreachable"
+        ? "We didn’t receive a response. Reload the interview to check what was saved before retrying."
+        : errorMessage(cause));
     } finally {
       setSubmitting(false);
     }
@@ -251,13 +255,26 @@ useEffect(() => {
         {session && !loading ? (
           <>
             <div className="progress-row">
-              <span>{session.interview_complete ? `${session.turn_count} answered` : `Question ${session.turn_count + 1}`}</span>
+              <span>{session.interview_complete || session.report_pending ? `${session.turn_count} answered` : `Question ${session.turn_count + 1}`}</span>
               <span className="status-pill">
-                {session.interview_complete ? "Completed" : "In progress"}
+                {session.interview_complete ? "Completed" : session.report_pending ? "Report pending" : "In progress"}
               </span>
             </div>
 
-            {session.interview_complete ? (
+            {session.report_pending ? (
+              <section className="completion" aria-live="polite">
+                <h1 className="question-heading">All answers saved</h1>
+                <p className="muted">
+                  {session.report_error ?? "Your assessment is not ready yet."}
+                  {" "}You don’t need to answer any questions again.
+                </p>
+                {session.report_retryable ? (
+                  <button className="button primary" disabled={submitting} onClick={() => void submitTurn()}>
+                    {submitting ? "Generating report…" : "Retry assessment report"}
+                  </button>
+                ) : <p>Please contact the interviewer for help with your report.</p>}
+              </section>
+            ) : session.interview_complete ? (
               <section className="completion">
                 <div className="completion-mark">✓</div>
                 <h1>Interview completed</h1>
@@ -285,7 +302,10 @@ useEffect(() => {
                   </div>
                 )}
 
-                <form className="answer-form" onSubmit={submitAnswer}>
+                <form className="answer-form" onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitTurn();
+                }}>
                   <label htmlFor="candidate-answer">Your answer</label>
                   <textarea
                     id="candidate-answer"
@@ -750,7 +770,7 @@ const loadJobs = useCallback(async () => {
                               interview.status === "completed" ? "completed" : ""
                             }`}
                           >
-                            {interview.status.replaceAll("_", " ")}
+                              {interview.report_pending ? "Report pending" : interview.status.replaceAll("_", " ")}
                           </span>
                         </div>
 
@@ -768,7 +788,9 @@ const loadJobs = useCallback(async () => {
                           </p>
                         ) : (
                           <p className="assessment-empty">
-                            This interview is still in progress.
+                            {interview.report_pending
+                              ? "All answers saved. Reopen the candidate link to retry the report."
+                              : "This interview is still in progress."}
                           </p>
                         )}
                         {interview.status === "in_progress" && (

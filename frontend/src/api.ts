@@ -56,6 +56,9 @@ export interface InterviewSession {
   status: string;
   current_question: string | null;
   interview_complete: boolean;
+  report_pending: boolean;
+  report_error: string | null;
+  report_retryable: boolean;
   turn_count: number;
   assessment_report: AssessmentReport | null;
 }
@@ -69,6 +72,7 @@ export interface InterviewSessionSummary {
   job_id: string;
   status: string;
   created_at: string;
+  report_pending: boolean;
   turn_count: number;
   assessment_report: AssessmentReport | null;
 }
@@ -224,6 +228,9 @@ export function createApi(token: string) {
       send<{ candidate_token: string }>(`/interviews/${sessionId}/candidate-access`, { method: "POST" }),
 
     getInterview: (sessionId: string) => send<InterviewSession>(`/interviews/${sessionId}`),
+
+    retryReport: (sessionId: string) =>
+      send<InterviewSession>(`/interviews/${sessionId}/report`, { method: "POST" }),
 
     submitAnswer: (sessionId: string, candidateAnswer: string, expectedTurn: number) =>
       send<InterviewSession>(`/interviews/${sessionId}/answers`, {

@@ -11,6 +11,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from talentscout.agents.answer_evaluation import InterviewDecision
+from talentscout.agents.assessment_report import AssessmentReportAgent
 from talentscout.agents.graph import build_interview_graph
 from talentscout.api import guests
 from talentscout.api.main import create_app
@@ -26,16 +27,18 @@ from talentscout.db.models import (
 from talentscout.db.session import SessionFactory, engine, get_session
 from talentscout.embeddings.jina import JinaEmbeddingService
 from talentscout.jobs.api import interviews
+from talentscout.llm.groq import GroqRateLimitError
 from unit.test_interview_graph import (
     FakeAnswerEvaluationAgent,
     FakeAssessmentReportAgent,
     FakeLLM,
-    FakeRoleCompetencyAgent,
+    TwoCompetencyRoleAgent,
 )
 
 
 @pytest.mark.integration
-async def test_guest_workflow(monkeypatch, recruiter_headers):
+@pytest.mark.parametrize("failure", ["none", "omission", "repeated", "rate_limit"])
+async def test_guest_workflow(monkeypatch, recruiter_headers, failure):
     settings = get_settings()
     monkeypatch.setattr(settings, "guest_enabled", True)
     monkeypatch.setattr(settings, "jina_api_key", "offline")
@@ -43,11 +46,28 @@ async def test_guest_workflow(monkeypatch, recruiter_headers):
     monkeypatch.setattr(settings, "guest_daily_operations", 100)
     identities = [uuid4(), uuid4()]
     llm = FakeLLM()
+    evaluator = FakeAnswerEvaluationAgent(next_action=InterviewDecision.CONTINUE)
+    embeddings = []
+    prompts = []
+
+    async def generate_report(**kwargs):
+        prompts.append(kwargs["user_prompt"])
+        if failure == "rate_limit" and len(prompts) == 1:
+            raise GroqRateLimitError()
+        report = await FakeAssessmentReportAgent().generate(None)
+        omissions = {"omission": 1, "repeated": 2}.get(failure, 0)
+        report.competency_assessments[0].name = (
+            "Database scalability" if len(prompts) <= omissions else "API resilience"
+        )
+        return report
+
+    monkeypatch.setattr(llm, "generate_structured", generate_report, raising=False)
 
     async def signup(settings, captcha):
         return identities[int(captcha)]
 
     async def embed(self, text):
+        embeddings.append(text)
         return [1.0] * 1024
 
     async def embed_many(self, texts):
@@ -57,11 +77,10 @@ async def test_guest_workflow(monkeypatch, recruiter_headers):
         return build_interview_graph(
             retriever=retriever,
             llm=llm,
-            role_competency_agent=FakeRoleCompetencyAgent(),
-            answer_evaluation_agent=FakeAnswerEvaluationAgent(
-                next_action=InterviewDecision.CONTINUE,
-            ),
-            assessment_report_agent=FakeAssessmentReportAgent(),
+            role_competency_agent=TwoCompetencyRoleAgent(),
+            answer_evaluation_agent=evaluator,
+            assessment_report_agent=AssessmentReportAgent(llm),
+            defer_report=kwargs["defer_report"],
         )
 
     monkeypatch.setattr(guests, "anonymous_signup", signup)
@@ -117,6 +136,9 @@ async def test_guest_workflow(monkeypatch, recruiter_headers):
             url = "/interviews/" + started["id"]
             renew = url + "/candidate-access"
             candidate = {"Authorization": "Bearer " + started["candidate_token"]}
+            retry = url + "/report"
+            assert (await client.post(retry, headers=candidate)).status_code == 409
+            assert (await client.post(retry, headers=second)).status_code == 401
             assert (await client.post(renew, headers=second)).status_code == 404
             assert (await client.get(url, headers=second)).status_code == 401
             assert (await client.get(history, headers=candidate)).status_code == 401
@@ -129,13 +151,37 @@ async def test_guest_workflow(monkeypatch, recruiter_headers):
                     json={"candidate_answer": "Use backoff.", "expected_turn": turn},
                 )
                 assert result.status_code == 200
+            assert len(prompts) == (2 if failure in ("omission", "repeated") else 1)
+            if failure in ("omission", "repeated"):
+                assert "omitted competencies" in prompts[1] and "API resilience" in prompts[1]
+            if failure in ("repeated", "rate_limit"):
+                assert result.json()["report_error"]
+                pending = (await client.get(url, headers=candidate)).json()
+                assert pending["report_pending"] and not pending["interview_complete"]
+                assert pending["turn_count"] == 5 and pending["current_question"] is None
+                assert pending["assessment_report"] is None
+                assert (await client.get(history)).json()[0]["report_pending"]
+                replay = await client.post(
+                    url + "/answers", headers=candidate,
+                    json={"candidate_answer": "Duplicate", "expected_turn": 4},
+                )
+                assert replay.status_code == 409
+                before = len(embeddings)
+                result = await client.post(retry, headers=candidate)
+                assert result.status_code == 200
+                assert len(embeddings) == before
+            assert result.json()["interview_complete"] and not result.json()["report_pending"]
+            assert result.json()["turn_count"] == evaluator.call_count == 5
+            calls = len(prompts)
+            assert (await client.post(retry, headers=candidate)).json() == result.json()
+            assert len(prompts) == calls
             report = result.json()["assessment_report"]
             assert report and (await client.get(history)).json()[0]["assessment_report"] == report
-            assert (await client.post(history)).status_code == 201
             # Start a fresh minute bucket to exercise the interview cap independently.
             await connection.execute(
                 delete(GuestUsage).where(GuestUsage.bucket == f"provider:{identities[0]}")
             )
+            assert (await client.post(history)).status_code == 201
             third = await client.post(history)
             assert third.status_code == 429
             assert "two interviews" in third.json()["detail"]

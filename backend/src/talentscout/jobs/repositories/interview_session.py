@@ -50,6 +50,20 @@ class InterviewSessionRepository:
         )
         return list(result.scalars().all())
 
+    async def lock_for_report(self, interview: InterviewSession) -> bool:
+        """Skip concurrent report requests and stale snapshots before spending tokens."""
+        locked = await self.session.scalar(
+            select(InterviewSession.id)
+            .where(
+                InterviewSession.id == interview.id,
+                InterviewSession.status == InterviewSessionStatus.IN_PROGRESS,
+                InterviewSession.state == interview.state,
+                InterviewSession.candidate_token_digest == interview.candidate_token_digest,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        return locked is not None
+
     async def update_if_unchanged(
         self,
         interview_session: InterviewSession,

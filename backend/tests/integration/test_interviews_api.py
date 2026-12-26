@@ -20,6 +20,30 @@ from talentscout.db.models.interview_session import InterviewSession
 from talentscout.db.models.job import Job
 from talentscout.db.session import SessionFactory
 from talentscout.jobs.api.interviews import get_interview_graph
+from talentscout.jobs.repositories.interview_session import InterviewSessionRepository
+
+
+@pytest.mark.integration
+async def test_only_one_report_request_can_hold_the_session() -> None:
+    job = Job(id=uuid4(), title="Report test", description="Test isolation")
+    interview = InterviewSession(id=uuid4(), job_id=job.id, state={"report_pending": True})
+    async with SessionFactory() as setup:
+        setup.add(job)
+        await setup.flush()
+        setup.add(interview)
+        await setup.commit()
+    try:
+        async with SessionFactory() as first, SessionFactory() as second:
+            owner = InterviewSessionRepository(first)
+            other = InterviewSessionRepository(second)
+            assert await owner.lock_for_report(interview)
+            assert not await other.lock_for_report(interview)
+            await first.rollback()
+            assert await other.lock_for_report(interview)
+    finally:
+        async with SessionFactory() as cleanup:
+            await cleanup.execute(delete(Job).where(Job.id == job.id))
+            await cleanup.commit()
 
 
 class FakeInterviewGraph:

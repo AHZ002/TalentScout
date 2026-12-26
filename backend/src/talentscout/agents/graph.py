@@ -399,6 +399,8 @@ def build_interview_graph(
     role_competency_agent: RoleCompetencyAgent | None = None,
     answer_evaluation_agent: AnswerEvaluationAgent | None = None,
     assessment_report_agent: AssessmentReportAgent | None = None,
+    *,
+    defer_report: bool = False,
 ) -> Any:
     """Build the initial LangGraph interview workflow."""
     # Allow tests and future callers to inject a controlled Role Competency Agent.
@@ -449,11 +451,22 @@ def build_interview_graph(
         config: RunnableConfig,
     ) -> InterviewState:
         """Evaluate the latest answer before generating the next question."""
-        return await evaluate_answer(
+        evaluated = await evaluate_answer(
             state,
             evaluation_agent,
             config.get("configurable", {}).get("max_turns", MAX_INTERVIEW_TURNS),
         )
+        if defer_report and evaluated.get("interview_complete"):
+            # Let the API commit the final turn before starting the report request.
+            return {
+                **evaluated,
+                "report_pending": True,
+                "interview_complete": False,
+                "current_question": None,
+                "current_question_competency": None,
+                "candidate_answer": "",
+            }
+        return evaluated
 
     async def assessment_report_node(
         state: InterviewState,
@@ -476,6 +489,8 @@ def build_interview_graph(
         return {
             **state,
             "assessment_report": report,
+            "report_pending": False,
+            "interview_complete": True,
             "current_question": None,
             "current_question_competency": None,
         }
@@ -503,6 +518,9 @@ def build_interview_graph(
 
     def route_interview(state: InterviewState) -> str:
         """Route initial and follow-up interview turns to the correct nodes."""
+        if state.get("report_pending"):
+            return "report"
+
         if "role_competency_analysis" not in state:
             return "initial"
 
@@ -513,6 +531,8 @@ def build_interview_graph(
 
     def route_after_evaluation(state: InterviewState) -> str:
         """Continue interviewing or generate the final report."""
+        if state.get("report_pending"):
+            return "save"
         if state.get("interview_complete", False):
             return "report"
 
@@ -523,6 +543,7 @@ def build_interview_graph(
         route_interview,
         {
             "initial": "role_competency",
+            "report": "assessment_report",
             "follow_up": "answer_evaluation",
             "resume": "interviewer",
         },
@@ -534,6 +555,7 @@ def build_interview_graph(
         "answer_evaluation",
         route_after_evaluation,
         {
+            "save": END,
             "report": "assessment_report",
             "interviewer": "interviewer",
         },

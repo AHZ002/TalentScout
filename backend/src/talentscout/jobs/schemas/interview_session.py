@@ -29,6 +29,9 @@ class InterviewSessionResponse(BaseModel):
     status: InterviewSessionStatus
     current_question: str | None = None
     interview_complete: bool
+    report_pending: bool = False
+    report_error: str | None = None
+    report_retryable: bool = True
     turn_count: int
     assessment_report: AssessmentReport | None = None
 
@@ -42,6 +45,7 @@ class InterviewSessionSummaryResponse(BaseModel):
     job_id: UUID
     status: InterviewSessionStatus
     created_at: datetime
+    report_pending: bool = False
     turn_count: int
     assessment_report: AssessmentReport | None = None
 

@@ -52,6 +52,10 @@ class AssessmentReport(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
 
 
+class ReportValidationError(ValueError):
+    """A structured report conflicts with the interview's competency evidence."""
+
+
 class AssessmentReportAgent:
     """Use an LLM to synthesize the evidence collected during an interview."""
 
@@ -64,13 +68,25 @@ class AssessmentReportAgent:
         request: AssessmentReportRequest,
     ) -> AssessmentReport:
         """Generate and validate the final evidence-based assessment."""
-        report = await self.llm.generate_structured(
-            system_prompt=self._system_prompt(),
-            user_prompt=self._build_user_prompt(request),
-            response_model=AssessmentReport,
-        )
+        prompt = self._build_user_prompt(request)
 
-        return self._enforce_evidence_sufficiency(request, report)
+        async def generate_validated(feedback: str = "") -> AssessmentReport:
+            report = await self.llm.generate_structured(
+                system_prompt=self._system_prompt(),
+                user_prompt=prompt + feedback,
+                response_model=AssessmentReport,
+            )
+            return self._enforce_evidence_sufficiency(request, report)
+
+        try:
+            return await generate_validated()
+        except ReportValidationError as error:
+            # One correction for a semantic mismatch. Provider retries stay in the client.
+            feedback = (
+                f"\nPrevious report rejected. Validation feedback: {error}\n"
+                "Return a complete corrected report using only the supplied evidence."
+            )
+        return await generate_validated(feedback)
 
     @staticmethod
     def _enforce_evidence_sufficiency(
@@ -95,17 +111,17 @@ class AssessmentReportAgent:
 
         unknown_names = reported_names - required_names
         if unknown_names:
-            raise ValueError(
+            raise ReportValidationError(
                 f"Assessment report contains unknown competencies: {sorted(unknown_names)}"
             )
 
         duplicate_names = len(report.competency_assessments) != len(reported_names)
         if duplicate_names:
-            raise ValueError("Assessment report contains duplicate competency assessments.")
+            raise ReportValidationError("Assessment report contains duplicate competencies.")
 
         missing_sufficient_assessments = sufficiently_assessed - reported_names
         if missing_sufficient_assessments:
-            raise ValueError(
+            raise ReportValidationError(
                 "Assessment report omitted competencies with sufficient "
                 "interview evidence: "
                 f"{sorted(missing_sufficient_assessments)}"
@@ -215,6 +231,7 @@ class AssessmentReportAgent:
             ensure_ascii=False,
         )
 
+        names = [c.name for c in request.role_competency_analysis.competencies]
         return (
             "<job_description>\n"
             f"{request.job_description}\n"
@@ -230,5 +247,6 @@ class AssessmentReportAgent:
             f"Competencies still requiring evidence: {request.remaining_competencies}\n"
             "</completion_status>\n\n"
             "Generate an evidence-based final technical interview assessment. "
-            "Include every required competency from the role analysis."
+            "Include each competency exactly once, copying its name verbatim from this list: "
+            f"{json.dumps(names, ensure_ascii=False)}"
         )
