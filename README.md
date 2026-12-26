@@ -2,7 +2,7 @@
 
 TalentScout is an AI-powered technical screening platform. It turns a job description into a set of competencies, asks adaptive interview questions, and produces an assessment grounded in the candidate’s answers.
 
-The public homepage shows a walkthrough with fictional data. Live interviews are part of the private recruiter workspace.
+The homepage includes a fictional walkthrough. When live demos are enabled, **Try live demo** creates a temporary guest workspace without registration. Add a role, upload non-confidential company guidance, then open the candidate link in a second tab. Return to the original tab for the assessment. The owner workspace is separate.
 
 ## How it works
 
@@ -59,7 +59,7 @@ npm run dev
 
 Open the URL Vite prints, typically `http://localhost:5173`. The frontend uses `http://127.0.0.1:8000` by default. If you use a different API URL, set `VITE_API_BASE_URL` in the frontend environment and include the browser’s origin in `TALENTSCOUT_CORS_ORIGINS`.
 
-Use **Recruiter access** to sign in with the recruiter token. Starting a live interview produces a private candidate link valid for 24 hours. For an unfinished interview, use **Replace candidate link** in interview history to renew access and invalidate the previous link.
+Use **Owner access** to sign in with the recruiter token. Starting a live interview produces a private candidate link valid for 24 hours. For an unfinished interview, use **Replace candidate link** in interview history to renew access and invalidate the previous link.
 
 ## Checks
 
@@ -73,6 +73,26 @@ From the root, run the backend unit tests, lint, and source type checks.
 
 From `frontend/`, run `npm run lint` and `npm run build`. For integration tests, use a dedicated PostgreSQL test database with pgvector and the migrations applied. Set the test database URL and a valid Jina key, use local document storage, and run `.\.venv\Scripts\python.exe -m pytest -m integration` from the root.
 
-## Deployment status
+## Live demo setup
+
+Guest access defaults to off. Use the same Supabase project for PostgreSQL and anonymous Auth.
+
+1. Apply Alembic through revision `b38a46c9a512`. Existing jobs stay private. The migration revokes direct table grants for Supabase browser roles. Check for other grants, views and functions exposing these tables, and keep the owner storage bucket private.
+2. Enable [anonymous sign-ins](https://supabase.com/docs/guides/auth/auth-anonymous) and [Turnstile CAPTCHA protection](https://supabase.com/docs/guides/auth/auth-captcha) in Supabase Auth. Restrict the widget to the frontend hostname. Put its secret only in Supabase. The API forwards the challenge to Supabase and relies on Supabase to validate it. Signups share the backend IP, so check the anonymous sign-in rate limit.
+3. Enable [Supabase Cron](https://supabase.com/docs/guides/cron/quickstart) and run [guest_cleanup.sql](backend/guest_cleanup.sql) once in its SQL editor. Verify successful runs in Cron history. Access expires at 24 hours even if cleanup is delayed. Every five minutes the job deletes expired workspaces, related jobs, guidance, chunks, sessions, reports and associated anonymous users. Usage counters are retained for up to two days. Check for orphan anonymous users after signup or database failures.
+4. On Render configure `TALENTSCOUT_SUPABASE_URL`, `TALENTSCOUT_SUPABASE_PUBLISHABLE_KEY` (sb_publishable_ key), `TALENTSCOUT_GUEST_DAILY_OPERATIONS` and `TALENTSCOUT_GUEST_ENABLED=true`. Keep debug disabled. Set CORS to the exact frontend origin. Confirm a bogus challenge sent to `POST /guests` is rejected before opening the demo.
+5. Set the public `VITE_TURNSTILE_SITE_KEY` and `VITE_API_BASE_URL` for the Cloudflare frontend build and rebuild. Never put backend credentials in Vite. Use separate browsers to check isolation, role creation, upload, candidate link replacement, interview resumption and report generation.
+
+With a site key configured, the homepage checks `GET /guests/status` before offering the live demo. The sample remains available while the API starts or if the check fails. To pause guest access, set `TALENTSCOUT_GUEST_ENABLED=false` on Render and deploy that setting. This also blocks existing guest links. No frontend rebuild is required.
+
+### Limits and retention
+
+The API exchanges a successful anonymous signup for a random workspace credential. Only its digest is saved in PostgreSQL. The browser keeps the credential in tab session storage. Exiting clears local access. Anyone holding a candidate link can answer that interview and see its final report until expiry or replacement. Guest links expire with the workspace.
+
+Each workspace allows two roles, three files per role, two interviews and up to five questions per interview. Uploads accept PDF or UTF-8 TXT up to 2 MiB. Guest guidance must be text-readable, up to 20 PDF pages and 20,000 characters. Guest originals are discarded after processing. Extracted chunks, embeddings and interview state are retained temporarily. Jina and Groq process inputs under their own data policies. Use synthetic or non-sensitive information.
+
+PostgreSQL limits guest signup attempts to 10 per minute globally. Upload, start and answer attempts share a budget of 8 per minute and 24 per UTC day per workspace, with a configurable global daily cap (default 60). Attempts can count even on failure. One attempt may make multiple provider calls, including retries. Set provider-side spending limits and check free quotas before release. These limits do not guarantee zero cost.
+
+## Deployment notes
 
 Compose provides PostgreSQL for local development. The API and frontend run separately. Apply Alembic migrations to the intended database and configure the recruiter token on the API host before releasing the matching backend and frontend builds. Previously shared interview URLs require a new candidate link from the recruiter workspace. The recruiter credential grants access to the entire workspace and is intended for a single operator.

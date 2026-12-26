@@ -24,7 +24,7 @@ export interface GuidanceDocument {
   job_id: string;
   filename: string;
   content_type: string;
-  storage_path: string;
+  storage_path: string | null;
   status: "processing" | "completed" | "failed";
 }
 
@@ -111,7 +111,7 @@ export class ApiError extends Error {
 async function request<T>(token: string, path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   const headers = new Headers(init?.headers);
-  headers.set("Authorization", `Bearer ${token}`);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
 
   try {
     response = await fetch(`${API_BASE_URL}${path}`, { ...init, headers });
@@ -169,6 +169,23 @@ async function request<T>(token: string, path: string, init?: RequestInit): Prom
 // -----------------------------------------------------------------------------
 // API methods
 // -----------------------------------------------------------------------------
+
+export interface GuestSession {
+  token: string;
+  expires_at: string;
+}
+
+export function getGuestStatus(signal: AbortSignal) {
+  return request<{ enabled: boolean }>("", "/guests/status", { signal });
+}
+
+export function startGuest(captcha: string) {
+  return request<GuestSession>("", "/guests", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ captcha_token: captcha }),
+  });
+}
 
 export function createApi(token: string) {
   function send<T>(path: string, init?: RequestInit) {

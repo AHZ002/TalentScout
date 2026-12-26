@@ -648,7 +648,8 @@ async def test_interview_graph_keeps_unresolved_competency_as_target() -> None:
 
 
 @pytest.mark.asyncio
-async def test_interview_graph_records_max_turn_completion_reason() -> None:
+@pytest.mark.parametrize("limit", [5, 8])
+async def test_interview_graph_records_max_turn_completion_reason(limit: int) -> None:
     """Record an incomplete assessment when the safety limit is reached."""
     evaluation_agent = FakeAnswerEvaluationAgent(
         next_action=InterviewDecision.CONTINUE,
@@ -674,10 +675,13 @@ async def test_interview_graph_records_max_turn_completion_reason() -> None:
             {
                 **state,
                 "candidate_answer": "I would use basic exception handling.",
-            }
+            },
+            config={"configurable": {"max_turns": limit}} if limit == 5 else None,
         )
         if state["interview_complete"]:
             break
+
+    assert len(state["interview_history"]) == limit
 
     assert state["interview_complete"] is True
     assert state["completion_reason"] == "max_turns_reached"

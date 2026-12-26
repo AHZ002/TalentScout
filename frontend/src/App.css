@@ -252,6 +252,7 @@ label {
 
 input,
 textarea {
+  box-sizing: border-box;
   width: 100%;
   min-width: 0;
   padding: 12px 13px;
@@ -277,6 +278,7 @@ textarea {
 }
 
 .button {
+  box-sizing: border-box;
   display: inline-flex;
   min-height: 42px;
   align-items: center;
@@ -302,7 +304,7 @@ textarea {
 }
 
 .button.primary {
-  background: var(--accent);
+  background: #7732bc;
   color: #fff;
 }
 
@@ -527,8 +529,25 @@ textarea {
   letter-spacing: -0.04em;
 }
 
+.demo-intro {
+  display: grid;
+  gap: 14px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 28px;
+  margin-bottom: 8px;
+}
+
+.demo-intro > * { margin: 0; }
+.demo-intro .button { justify-self: start; }
+
+@media (max-width: 600px) {
+  .app-shell .topbar { flex-wrap: wrap; padding: 12px 0; }
+  .app-shell .topbar > .muted { display: none; }
+}
+
 .walkthrough {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   text-align: left;
 }

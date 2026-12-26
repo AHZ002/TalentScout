@@ -5,6 +5,7 @@ from copy import deepcopy
 from typing import Any, cast
 from uuid import UUID
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,8 +15,10 @@ from talentscout.agents.state_serializer import deserialize_interview_state
 from talentscout.api.access import (
     issue_candidate_access,
     require_interview_access,
-    require_recruiter,
+    require_job,
+    require_session_owner,
 )
+from talentscout.api.guests import check_interview_limit, lock_guest
 from talentscout.db.models.interview_session import InterviewSession, InterviewSessionStatus
 from talentscout.db.session import get_session
 from talentscout.documents.retriever import DocumentRetriever
@@ -42,6 +45,16 @@ from talentscout.jobs.services.interview_session import (
 from talentscout.llm.groq import GroqLLMService, GroqServiceError
 
 router = APIRouter(tags=["interviews"])
+
+
+def get_job_interview_service(
+    workspace_id: UUID | None = Depends(require_job),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> InterviewSessionService:
+    return InterviewSessionService(
+        session_repository=InterviewSessionRepository(session),
+        job_repository=JobRepository(session, workspace_id),
+    )
 
 
 def get_interview_session_service(
@@ -109,10 +122,14 @@ def build_session_summary_response(
 async def invoke_interview_graph(
     graph: Any,
     state: InterviewState,
+    *, guest: bool = False,
 ) -> InterviewState:
     """Invoke the interview graph and translate Groq failures into API errors."""
     try:
-        result = await graph.ainvoke(state)
+        if guest:
+            result = await graph.ainvoke(state, config={"configurable": {"max_turns": 5}})
+        else:
+            result = await graph.ainvoke(state)
     except GroqServiceError as exc:
         raise HTTPException(
             status_code=exc.status_code,
@@ -122,6 +139,10 @@ async def invoke_interview_graph(
                 "retryable": exc.retryable,
             },
         ) from exc
+    except httpx.HTTPError:
+        raise HTTPException(
+            503, "Guidance retrieval is temporarily unavailable. Please retry."
+        ) from None
 
     return cast(InterviewState, result)
 
@@ -130,14 +151,17 @@ async def invoke_interview_graph(
     "/jobs/{job_id}/interviews",
     response_model=InterviewStartResponse,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_recruiter)],
 )
 async def start_interview(
     job_id: UUID,
-    service: InterviewSessionService = Depends(get_interview_session_service),
+    workspace_id: UUID | None = Depends(require_job),
+    session: AsyncSession = Depends(get_session, scope="function"),
+    service: InterviewSessionService = Depends(get_job_interview_service),
     graph: Any = Depends(get_interview_graph, scope="function"),
 ) -> InterviewStartResponse:
     """Create a session and generate its first interview question."""
+    if workspace_id is not None:
+        await check_interview_limit(session, workspace_id)
     try:
         interview_session = await service.create_session(job_id)
     except JobNotFoundError as exc:
@@ -176,11 +200,10 @@ async def start_interview(
 @router.get(
     "/jobs/{job_id}/interviews",
     response_model=list[InterviewSessionSummaryResponse],
-    dependencies=[Depends(require_recruiter)],
 )
 async def list_job_interviews(
     job_id: UUID,
-    service: InterviewSessionService = Depends(get_interview_session_service),
+    service: InterviewSessionService = Depends(get_job_interview_service),
 ) -> list[InterviewSessionSummaryResponse]:
     """Return interview history and assessment reports for a recruiter job."""
     try:
@@ -200,10 +223,10 @@ async def list_job_interviews(
 @router.get(
     "/interviews/{session_id}",
     response_model=InterviewSessionResponse,
-    dependencies=[Depends(require_interview_access, scope="function")],
 )
 async def get_interview(
     session_id: UUID,
+    workspace_id: UUID | None = Depends(require_interview_access),
     service: InterviewSessionService = Depends(get_interview_session_service),
 ) -> InterviewSessionResponse:
     """Return the current state of an interview session."""
@@ -222,13 +245,16 @@ async def get_interview(
 @router.post(
     "/interviews/{session_id}/candidate-access",
     response_model=CandidateAccessResponse,
-    dependencies=[Depends(require_recruiter)],
 )
 async def renew_candidate_access(
     session_id: UUID,
+    workspace_id: UUID | None = Depends(require_session_owner),
+    session: AsyncSession = Depends(get_session, scope="function"),
     service: InterviewSessionService = Depends(get_interview_session_service),
 ) -> CandidateAccessResponse:
     """Replace the link for an existing, unfinished session."""
+    if workspace_id is not None:
+        await lock_guest(session, workspace_id)
     interview = await service.get_session(session_id)
     if interview is None:
         raise HTTPException(
@@ -244,11 +270,12 @@ async def renew_candidate_access(
 @router.post(
     "/interviews/{session_id}/answers",
     response_model=InterviewSessionResponse,
-    dependencies=[Depends(require_interview_access, scope="function")],
 )
 async def submit_interview_answer(
     session_id: UUID,
     data: InterviewAnswerSubmit,
+    workspace_id: UUID | None = Depends(require_interview_access),
+    session: AsyncSession = Depends(get_session, scope="function"),
     service: InterviewSessionService = Depends(get_interview_session_service),
     graph: Any = Depends(get_interview_graph, scope="function"),
 ) -> InterviewSessionResponse:
@@ -274,11 +301,23 @@ async def submit_interview_answer(
             detail="This question is no longer current. Reload the interview to continue.",
         )
 
+    if workspace_id is not None:
+        await lock_guest(session, workspace_id, provider=True)
+        # A competing submission or link replacement may have committed during reservation.
+        original_digest = interview_session.candidate_token_digest
+        original_state = interview_session.state
+        await session.refresh(interview_session)
+        if (
+            interview_session.candidate_token_digest != original_digest
+            or interview_session.state != original_state
+        ):
+            raise HTTPException(409, "The interview changed. Reopen your current link.")
+
     # Capture the persisted state before modifying the graph input.
     expected_state = deepcopy(interview_session.state)
 
     state["candidate_answer"] = data.candidate_answer
-    result = await invoke_interview_graph(graph, state)
+    result = await invoke_interview_graph(graph, state, guest=workspace_id is not None)
 
     try:
         saved_session = await service.save_state(

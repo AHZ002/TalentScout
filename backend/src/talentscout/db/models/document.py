@@ -39,9 +39,9 @@ class Document(Base):
         String(100),
         nullable=False,
     )
-    storage_path: Mapped[str] = mapped_column(
+    storage_path: Mapped[str | None] = mapped_column(
         String(500),
-        nullable=False,
+        nullable=True,
     )
     status: Mapped[DocumentStatus] = mapped_column(
         String(20),

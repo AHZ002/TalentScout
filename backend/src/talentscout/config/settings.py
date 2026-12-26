@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     environment: Environment = "development"
     debug: bool = False
     recruiter_token: SecretStr | None = Field(default=None, min_length=32)
+    guest_enabled: bool = False
+    supabase_publishable_key: SecretStr | None = None
+    guest_daily_operations: int = Field(default=60, ge=0)
     database_url: str = Field(
         default="postgresql+psycopg://talentscout:talentscout@localhost:5432/talentscout",
         min_length=1,

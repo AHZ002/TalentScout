@@ -23,7 +23,7 @@ class DocumentService:
     def __init__(
         self,
         repository: DocumentRepository,
-        storage: StorageService,
+        storage: StorageService | None,
         processor: DocumentProcessor,
         chunker: DocumentChunker,
         chunk_repository: DocumentChunkRepository,
@@ -44,11 +44,12 @@ class DocumentService:
         content_type: str,
     ) -> Document:
         """Store an Additional Interview Guidance document and process its text."""
-        storage_path = await self.storage.save(
-            content=content,
-            filename=filename,
-            content_type=content_type,
-        )
+        # Guest uploads never leave a raw file in object storage.
+        storage_path = None
+        if self.storage is not None:
+            storage_path = await self.storage.save(
+                content=content, filename=filename, content_type=content_type,
+            )
 
         document = Document(
             job_id=job_id,
@@ -101,6 +102,9 @@ class DocumentService:
             RuntimeError,
             httpx.HTTPError,
         ):
+            if self.storage is None:
+                # Roll back guest documents on failure so retries remain possible.
+                raise
             # Mark the document as failed when an expected external-processing
             # or document-processing error occurs.
             document.status = DocumentStatus.FAILED

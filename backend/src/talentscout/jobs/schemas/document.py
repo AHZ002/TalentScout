@@ -22,5 +22,5 @@ class DocumentResponse(BaseModel):
     job_id: UUID
     filename: str
     content_type: str
-    storage_path: str
+    storage_path: str | None
     status: DocumentStatus

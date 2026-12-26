@@ -9,14 +9,17 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import {
   ApiError,
   createApi,
+  getGuestStatus,
   type AssessmentReport,
   type GuidanceDocument,
   type InterviewSession,
   type InterviewSessionSummary,
   type Job,
+  type GuestSession,
   type TalentScoutApi,
 } from "./api";
 import { MarkdownText } from "./MarkdownText";
+import { GuestAccess } from "./GuestAccess";
 import "./App.css";
 
 function errorMessage(error: unknown): string {
@@ -214,6 +217,11 @@ useEffect(() => {
       const updated = await api.submitAnswer(sessionId, answer.trim(), session.turn_count);
       setSession(updated);
       setAnswer("");
+      if (updated.interview_complete && "BroadcastChannel" in window) {
+        const channel = new BroadcastChannel("talentscout.history");
+        channel.postMessage("completed");
+        channel.close();
+      }
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -292,7 +300,7 @@ useEffect(() => {
                   />
                   <div className="form-footer">
                     <span className="muted">
-                      Be specific and explain your reasoning.
+                      Explain your reasoning. Leave out confidential or personal information.
                     </span>
                     <button
                       className="button primary"
@@ -312,7 +320,9 @@ useEffect(() => {
   );
 }
 
-function RecruiterDashboard({ api, onSignOut }: { api: TalentScoutApi; onSignOut: () => void }) {
+function RecruiterDashboard({ api, onSignOut, expires }: {
+  api: TalentScoutApi; onSignOut: () => void; expires?: string;
+}) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [selectedJobId, setSelectedJobId] = useState("");
   const [documents, setDocuments] = useState<GuidanceDocument[]>([]);
@@ -327,6 +337,21 @@ function RecruiterDashboard({ api, onSignOut }: { api: TalentScoutApi; onSignOut
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [invite, setInvite] = useState<{ jobId: string; url: string } | null>(null);
+
+  useEffect(() => {
+    const refreshHistory = () => setHistoryRevision((revision) => revision + 1);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refreshHistory();
+    };
+    // No links, answers or report content are passed between tabs.
+    const channel = "BroadcastChannel" in window ? new BroadcastChannel("talentscout.history") : null;
+    channel?.addEventListener("message", refreshHistory);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      channel?.close();
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, []);
 
   const selectedJob = jobs.find((job) => job.id === selectedJobId);
 
@@ -461,6 +486,10 @@ const loadJobs = useCallback(async () => {
   async function uploadDocument(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!selectedJobId || !file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setError("Choose a file up to 2 MB.");
+      return;
+    }
 
     setBusy(true);
     setError("");
@@ -506,17 +535,24 @@ const loadJobs = useCallback(async () => {
       <header className="topbar">
         <a className="brand" href="#/">TalentScout</a>
         <span className="muted">Adaptive technical screening</span>
-        <button className="button secondary small" onClick={() => void loadJobs()}>Refresh</button>
-        <button className="button secondary small" onClick={onSignOut}>Sign out</button>
+        <button className="button secondary small" onClick={() => {
+          void loadJobs();
+          setHistoryRevision((revision) => revision + 1);
+        }}>Refresh</button>
+        <button className="button secondary small" onClick={onSignOut}>{expires ? "Exit demo" : "Sign out"}</button>
       </header>
 
       <section className="hero">
         <div>
-          <p className="eyebrow">RECRUITER WORKSPACE</p>
+          <p className="eyebrow">{expires ? "GUEST WORKSPACE" : "RECRUITER WORKSPACE"}</p>
           <h1>Build better technical interviews.</h1>
           <p className="muted">
             Create a role, add relevant guidance, and launch an AI-led interview.
           </p>
+          {expires && <p className="muted">
+            Up to 2 roles and 2 interviews with 5 questions each. Access ends {formatInterviewDate(expires)}.
+            Use only non-confidential material.
+          </p>}
         </div>
         <div className="hero-stat">
           <strong>{jobs.length}</strong>
@@ -598,8 +634,8 @@ const loadJobs = useCallback(async () => {
                 maxLength={20000}
                 required
               />
-              <button className="button primary" disabled={busy}>
-                {busy ? "Please wait…" : "Create role"}
+              <button className="button primary" disabled={busy || Boolean(expires && jobs.length >= 2)}>
+                {expires && jobs.length >= 2 ? "Role limit reached" : busy ? "Please wait…" : "Create role"}
               </button>
             </form>
           </div>
@@ -632,7 +668,11 @@ const loadJobs = useCallback(async () => {
               </p>
 
               <form className="upload-box" onSubmit={uploadDocument}>
-                <label htmlFor="guidance-file">Choose a PDF or text file</label>
+                <label htmlFor="guidance-file">Choose a PDF or text file (2 MB max)</label>
+                {expires && <small className="muted">
+                  Up to 3 files per role, 20 PDF pages and 20,000 characters per file.
+                  Text is processed by AI services and may appear in questions.
+                </small>}
                 <input
                   id="guidance-file"
                   type="file"
@@ -642,7 +682,7 @@ const loadJobs = useCallback(async () => {
                 <button
                   className="button secondary"
                   type="submit"
-                  disabled={busy || !file}
+                  disabled={busy || !file || Boolean(expires && documents.length >= 3)}
                 >
                   {busy ? "Processing…" : "Upload guidance"}
                 </button>
@@ -651,7 +691,7 @@ const loadJobs = useCallback(async () => {
               <div className="document-list">
                 {documents.map((doc) => (
                   <div className="document-item" key={doc.id}>
-                    <span className="document-icon">PDF</span>
+                    <span className="document-icon">{doc.content_type === "text/plain" ? "TXT" : "PDF"}</span>
                     <span className="document-copy">
                       <strong>{doc.filename}</strong>
                       <span className="muted">{doc.content_type}</span>
@@ -763,9 +803,9 @@ const loadJobs = useCallback(async () => {
               </div>
               {invite?.jobId === selectedJobId && (
                 <div className="stack-form candidate-invite">
-                  <label htmlFor="candidate-link">Candidate link (valid for 24 hours)</label>
+                  <label htmlFor="candidate-link">Candidate link {expires ? "(expires with workspace)" : "(valid for 24 hours)"}</label>
                   <input id="candidate-link" value={invite.url} readOnly onFocus={(event) => event.target.select()} />
-                  <a className="button secondary" href={invite.url}>Open candidate interview</a>
+                  <a className="button secondary" href={invite.url} target="_blank" rel="noopener noreferrer">Open candidate interview</a>
                 </div>
               )}
               {selectedJob.status === "closed" ? (
@@ -801,17 +841,41 @@ const sampleReport: AssessmentReport = {
   confidence: 0.85,
 };
 
-function PublicWalkthrough() {
+const hasSiteKey = Boolean(import.meta.env.VITE_TURNSTILE_SITE_KEY);
+const guestKey = "talentscout.guest";
+
+function readGuest(): GuestSession | null {
+  try {
+    const guest = JSON.parse(sessionStorage.getItem(guestKey) ?? "null");
+    return typeof guest?.token === "string" && Date.parse(guest.expires_at) > Date.now() ? guest : null;
+  } catch {
+    return null;
+  }
+}
+
+function PublicWalkthrough({ resume, demoEnabled }: { resume: boolean; demoEnabled: boolean }) {
   const [step, setStep] = useState(0);
 
   return (
     <main className="candidate-shell">
       <header className="topbar">
         <a className="brand" href="#/">TalentScout</a>
-        <a className="button secondary small" href="#/recruiter">Recruiter access</a>
+        <a className="button secondary small" href="#/recruiter">Owner access</a>
       </header>
       <section className="panel interview-panel walkthrough">
-        <h1 className="question-heading">See an adaptive interview</h1>
+        {demoEnabled && (
+          <div className="demo-intro">
+            <p className="eyebrow">LIVE DEMO</p>
+            <h1 className="question-heading">Interview for your own role</h1>
+            <p className="muted">
+              Add a job description and company guidance, try the AI interview in another tab,
+              then review your assessment. No account needed.
+            </p>
+            <a className="button primary" href="#/demo">{resume ? "Resume workspace" : "Try live demo"}</a>
+            <small className="muted">Use sample data only. External AI services process your inputs.</small>
+          </div>
+        )}
+        <h2 className="question-heading">See an adaptive interview</h2>
         <p className="muted">Sample walkthrough with fictional data and prewritten answers.</p>
         <p><strong>Role:</strong> Backend Engineer</p>
         <p><strong>Company guidance:</strong> Assess PostgreSQL connection pooling under load.</p>
@@ -876,12 +940,47 @@ function RecruiterSignIn({ onSignIn }: { onSignIn: (token: string) => void }) {
 
 function App() {
   const [hash, setHash] = useState(window.location.hash);
+  const [guest, setGuest] = useState(readGuest);
+  const rememberGuest = useCallback((session: GuestSession) => {
+    setGuest(session);
+    try { sessionStorage.setItem(guestKey, JSON.stringify(session)); }
+    catch { /* In-memory access still works if storage is disabled. */ }
+  }, []);
+
+  const exitDemo = useCallback(() => {
+    setGuest(null);
+    try { sessionStorage.removeItem(guestKey); }
+    catch { /* Storage is disabled. */ }
+    if (location.hash === "#/demo") location.hash = "#/";
+  }, []);
+
+  useEffect(() => {
+    if (!guest) return;
+    const timer = window.setTimeout(exitDemo, Date.parse(guest.expires_at) - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [guest, exitDemo]);
+
   const [recruiterToken, setRecruiterToken] = useState("");
   const [path, query] = hash.split("?", 2);
   const match = path.match(/^#\/interviews\/([0-9a-f-]+)$/i);
   const candidateToken = new URLSearchParams(query).get("access") ?? "";
-  const accessToken = match ? candidateToken : recruiterToken;
+  const accessToken = match ? candidateToken : path === "#/demo" ? guest?.token ?? "" : recruiterToken;
   const api = useMemo(() => createApi(accessToken), [accessToken]);
+  const [demoEnabled, setDemoEnabled] = useState(false);
+  const publicRoute = !match && path !== "#/recruiter";
+
+  useEffect(() => {
+    if (!hasSiteKey || !publicRoute) return;
+    const controller = new AbortController();
+    getGuestStatus(controller.signal)
+      .then(({ enabled }) => {
+        if (!controller.signal.aborted) setDemoEnabled(enabled === true);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDemoEnabled(false);
+      });
+    return () => controller.abort();
+  }, [publicRoute]);
 
   useEffect(() => {
     const onHashChange = () => setHash(window.location.hash);
@@ -908,7 +1007,13 @@ function App() {
       : <RecruiterSignIn onSignIn={setRecruiterToken} />;
   }
 
-  return <PublicWalkthrough />;
+  if (demoEnabled && path === "#/demo") {
+    return guest
+      ? <RecruiterDashboard key="guest" api={api} expires={guest.expires_at} onSignOut={exitDemo} />
+      : <GuestAccess onReady={rememberGuest} />;
+  }
+
+  return <PublicWalkthrough resume={Boolean(guest)} demoEnabled={demoEnabled} />;
 }
 
 export default App;

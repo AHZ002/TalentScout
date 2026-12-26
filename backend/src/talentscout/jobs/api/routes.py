@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from talentscout.api.access import require_recruiter
+from talentscout.api.guests import check_job_limit
 from talentscout.db.models.job import Job
 from talentscout.db.session import get_session
 from talentscout.jobs.repositories.job import JobRepository
@@ -14,10 +15,11 @@ router = APIRouter(prefix="/jobs", tags=["jobs"], dependencies=[Depends(require_
 
 
 def get_job_service(
+    workspace_id: UUID | None = Depends(require_recruiter),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> JobService:
     """Build the Job service using the current database session."""
-    repository = JobRepository(session)
+    repository = JobRepository(session, workspace_id)
     return JobService(repository)
 
 
@@ -28,9 +30,13 @@ def get_job_service(
 )
 async def create_job(
     data: JobCreate,
+    workspace_id: UUID | None = Depends(require_recruiter),
+    session: AsyncSession = Depends(get_session, scope="function"),
     service: JobService = Depends(get_job_service),
 ) -> Job:
     """Create a new hiring job."""
+    if workspace_id is not None:
+        await check_job_limit(session, workspace_id)
     return await service.create_job(data)
 
 

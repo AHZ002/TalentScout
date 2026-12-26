@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, String, Text
+from sqlalchemy import DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from talentscout.db.base import Base
@@ -24,6 +24,9 @@ class Job(Base):
     id: Mapped[UUID] = mapped_column(
         primary_key=True,
         default=uuid4,
+    )
+    workspace_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("guest_workspaces.id", ondelete="CASCADE"), index=True
     )
     title: Mapped[str] = mapped_column(
         String(200),
