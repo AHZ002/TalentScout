@@ -1,5 +1,7 @@
 # TalentScout
 
+Copyright © 2026 AHZ002. Licensed under the [MIT License](LICENSE).
+
 [Live demo](https://talentscout.abdulhadizeeshan79.workers.dev/) · [API docs](https://talentscout-b9su.onrender.com/docs) · [Backend health check](https://talentscout-b9su.onrender.com/health)
 
 Backend API base URL `https://talentscout-b9su.onrender.com`
