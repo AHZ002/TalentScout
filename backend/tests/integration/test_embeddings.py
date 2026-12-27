@@ -6,6 +6,7 @@ from talentscout.embeddings.jina import JinaEmbeddingService
 
 
 @pytest.mark.integration
+@pytest.mark.usefixtures("live_jina")
 @pytest.mark.asyncio
 async def test_jina_generates_1024_dimensional_embedding() -> None:
     """Verify that Jina returns a valid 1024-dimensional embedding."""

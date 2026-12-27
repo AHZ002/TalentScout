@@ -11,6 +11,7 @@ from talentscout.db.session import SessionFactory
 
 
 @pytest.mark.integration
+@pytest.mark.usefixtures("live_jina")
 @pytest.mark.asyncio
 async def test_create_and_get_job_document(recruiter_headers: dict[str, str]) -> None:
     """Verify that a document can be uploaded and retrieved for a job."""

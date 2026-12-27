@@ -1,0 +1,29 @@
+name: Bug report
+description: Report a reproducible problem with TalentScout
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use fictional inputs. Omit links to interviews, credentials, documents and personal data.
+        For sensitive problems follow [SECURITY.md](https://github.com/AHZ002/TalentScout/security/policy).
+  - type: input
+    id: environment
+    attributes:
+      label: Where did this happen?
+      description: Include the page or endpoint, local commit or public demo, and browser or runtime version.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the workspace type and whether you refreshed or retried a request.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened instead?
+      description: Include a sanitized error message or HTTP status if available.
+    validations:
+      required: true

@@ -1,5 +1,9 @@
 # TalentScout
 
+[Live demo](https://talentscout.abdulhadizeeshan79.workers.dev/) · [API docs](https://talentscout-b9su.onrender.com/docs) · [Backend health check](https://talentscout-b9su.onrender.com/health)
+
+Backend API base URL `https://talentscout-b9su.onrender.com`
+
 TalentScout is an AI-powered technical screening platform. It turns a job description into a set of competencies, asks adaptive interview questions, and produces an assessment grounded in the candidate’s answers.
 
 The homepage includes a fictional walkthrough. When live demos are enabled, **Try live demo** creates a temporary guest workspace without registration. Add a role, upload non-confidential company guidance, then open the candidate link in a second tab. Return to the original tab for the assessment. The owner workspace is separate.
@@ -11,6 +15,22 @@ The homepage includes a fictional walkthrough. When live demos are enabled, **Tr
 3. The recruiter can review completed assessments in the role’s interview history. Each report includes competency-level findings, supporting evidence, and areas that need follow-up.
 
 The React and TypeScript frontend calls a FastAPI backend. LangGraph coordinates role analysis, question generation, answer evaluation, and reporting through Groq. Jina and pgvector support retrieval from optional guidance. PostgreSQL stores jobs, document metadata, and interview sessions.
+
+## Find your way around
+
+| Area | Start here |
+| --- | --- |
+| Recruiter and candidate views, guest access and typed HTTP client | [Frontend guide](frontend/README.md) |
+| HTTP routes, session persistence and access checks | [Interview API](backend/src/talentscout/jobs/api/interviews.py), [repositories](backend/src/talentscout/jobs/repositories), [guest workspaces](backend/src/talentscout/api/guests.py) |
+| Question selection, evaluation and reporting | [LangGraph workflow](backend/src/talentscout/agents/graph.py), [persisted state](backend/src/talentscout/agents/state_serializer.py) |
+| Guidance processing and job-scoped vector search | [Document service](backend/src/talentscout/jobs/services/document.py), [chunk repository](backend/src/talentscout/jobs/repositories/document_chunk.py) |
+| Schema and migrations | [SQLAlchemy models](backend/src/talentscout/db/models), [Alembic revisions](backend/migrations/versions) |
+
+The API saves the final answer before generating the assessment. If generation fails, the session can show a pending report. Retrying a recoverable failure runs the report step without submitting the answer again. The [guest workflow tests](backend/tests/integration/test_guest_workspace.py) exercise this path with synthetic data.
+
+## Contributing
+
+[@AHZ002](https://github.com/AHZ002) created and maintains TalentScout. See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks, bug reports and pull requests. Follow [SECURITY.md](SECURITY.md) for private vulnerability reporting. You can run the standard checks without AI provider accounts.
 
 ## Run locally
 
@@ -30,7 +50,7 @@ Set `TALENTSCOUT_GROQ_API_KEY` and `TALENTSCOUT_JINA_API_KEY` in the root `.env`
 
 ### 2. Start PostgreSQL and the API
 
-The following commands target the local Compose database and local file storage, overriding those two settings for this terminal. Wait for `docker compose ps` to show PostgreSQL as healthy before enabling pgvector and applying migrations.
+The following commands target the local Compose database and local file storage, overriding those two settings for this terminal. Compose publishes port 5432 with development credentials. Use a trusted development machine and restrict external access to that port. Wait for `docker compose ps` to show PostgreSQL as healthy before enabling pgvector and applying migrations.
 
 ```powershell
 $env:TALENTSCOUT_DATABASE_URL = 'postgresql+psycopg://talentscout:talentscout@localhost:5432/talentscout'
@@ -71,7 +91,7 @@ From the root, run the backend unit tests, lint, and source type checks.
 .\.venv\Scripts\python.exe -m mypy backend/src
 ```
 
-From `frontend/`, run `npm run lint` and `npm run build`. For integration tests, use a dedicated PostgreSQL test database with pgvector and the migrations applied. Set the test database URL and a valid Jina key, use local document storage, and run `.\.venv\Scripts\python.exe -m pytest -m integration` from the root.
+From `frontend/`, run `npm run lint` and `npx --no-install tsc -b`. Use `npm run build` when verifying a production bundle. Follow the [isolated database instructions](CONTRIBUTING.md#database-tests) before running integration tests. Pytest ignores the application's `.env` and skips live Jina tests unless explicitly enabled.
 
 ## Live demo setup
 
